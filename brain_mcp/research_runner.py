@@ -18,12 +18,16 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from brain_mcp.research import (
     STRATEGY_TEMPLATES,
+    analyze_submission_gate_failures,
     audit_alpha_research_completion,
     build_alpha_variants,
     compact_alpha_research_ledger,
     diagnose_alpha_research_ledger,
+    export_alpha_completion_manifest,
+    export_alpha_dataset_lineage_report,
     export_alpha_research_report,
     export_alpha_evidence_bundle,
+    export_alpha_submission_queue,
     export_qualified_alpha_csv,
     expression_fingerprint,
     extract_alpha_metrics,
@@ -285,6 +289,8 @@ def step_alpha_research_run(
     poll_existing: bool = True,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     state_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Advance a research run by polling and optionally submitting new batches."""
@@ -293,8 +299,21 @@ def step_alpha_research_run(
     config = state["config"]
 
     actions: List[Dict[str, Any]] = []
-    if state.get("status") not in ("active", "target_reached"):
-        return {"success": False, "error": f"Run is not active: {state.get('status')}", "state": _public_state(state)}
+    status = state.get("status")
+    if status == "paused":
+        return {
+            "success": False,
+            "error": "Run is paused. Use control_alpha_research_run(action='resume') before stepping.",
+            "state": _public_state(state),
+        }
+    if status == "stopped":
+        return {
+            "success": False,
+            "error": "Run is stopped. Use control_alpha_research_run(action='reactivate') before stepping.",
+            "state": _public_state(state),
+        }
+    if status not in ("active", "target_reached"):
+        return {"success": False, "error": f"Run is not active: {status}", "state": _public_state(state)}
 
     if poll_existing:
         poll_result = _poll_pending_batches(state, pending_timeout_minutes=pending_timeout_minutes)
@@ -342,12 +361,43 @@ def step_alpha_research_run(
         })
 
     submitted = 0
+    low_priority_skips = 0
     while submitted < effective_new_batches:
         candidate = _next_batch_candidate(state)
         if candidate.get("error"):
             actions.append({"type": "candidate_error", **candidate})
             _log_event(state, "candidate_error", candidate)
             break
+        if min_priority_score is not None:
+            priority_score = int(candidate.get("priority_score") or 0)
+            if priority_score < int(min_priority_score):
+                low_priority_skips += 1
+                skip_action = {
+                    "type": "skip_low_priority",
+                    "key": candidate.get("key"),
+                    "dataset_id": candidate.get("dataset_id"),
+                    "field_id": candidate.get("field_id"),
+                    "strategy_id": candidate.get("strategy_id"),
+                    "priority_score": priority_score,
+                    "min_priority_score": int(min_priority_score),
+                    "risk_flags": candidate.get("risk_flags", []),
+                    "priority_reasons": candidate.get("priority_reasons", []),
+                }
+                actions.append(skip_action)
+                _record_failed_batch(
+                    state,
+                    candidate,
+                    f"Skipped by min_priority_score={int(min_priority_score)}; priority_score={priority_score}",
+                )
+                _log_event(state, "skip_low_priority", skip_action)
+                if low_priority_skips >= max_low_priority_skips:
+                    actions.append({
+                        "type": "throttle",
+                        "reason": "Maximum low-priority skip limit reached.",
+                        "max_low_priority_skips": max_low_priority_skips,
+                    })
+                    break
+                continue
 
         submission = _submit_batch(state, candidate)
         actions.append(submission)
@@ -427,6 +477,500 @@ def get_alpha_research_run_status(state_path: Optional[str] = None) -> Dict[str,
     }
 
 
+def preview_alpha_research_batches(
+    max_batches: int = 10,
+    state_path: Optional[str] = None,
+    output_path: Optional[str] = None,
+    include_expressions: bool = True,
+) -> Dict[str, Any]:
+    """Preview upcoming alpha research batches from local run state without API calls."""
+    path = _resolve_state_path(state_path)
+    if not path.exists():
+        return {"success": False, "error": f"Research run state not found: {path}", "state_path": str(path)}
+
+    state = _load_state(path)
+    config = state.get("config") or {}
+    fields = list(state.get("field_candidates") or [])
+    strategies = list(config.get("strategy_ids") or DEFAULT_STRATEGY_IDS)
+    if max_batches <= 0:
+        return {"success": False, "error": "max_batches must be positive", "state_path": str(path)}
+    if not fields:
+        return {
+            "success": True,
+            "state_path": str(path),
+            "generated_count": 0,
+            "batches": [],
+            "skipped": [],
+            "reason": "No local field_candidates are available. Run a bounded step/preflight discovery before previewing batches.",
+            "state": _public_state(state),
+        }
+
+    submitted = set(state.get("submitted_keys") or [])
+    planned_keys = set()
+    score_context = _preview_score_context(
+        ledger_path=config.get("ledger_path"),
+        min_sharpe=float(config.get("min_sharpe", 1.0)),
+    )
+    batches: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    field_index = int(state.get("field_cursor") or 0)
+    strategy_index = int(state.get("strategy_cursor") or 0)
+
+    while field_index < len(fields) and len(batches) < max_batches:
+        field = fields[field_index]
+        local_strategy_index = strategy_index if field_index == int(state.get("field_cursor") or 0) else 0
+        while local_strategy_index < len(strategies) and len(batches) < max_batches:
+            strategy_id = strategies[local_strategy_index]
+            local_strategy_index += 1
+            key = _batch_key(field.get("dataset_id", ""), field.get("field_id", ""), strategy_id)
+            if key in submitted or key in planned_keys:
+                skipped.append({"key": key, "reason": "already_submitted_or_planned"})
+                continue
+            if _candidate_is_blacklisted(state, field, strategy_id):
+                skipped.append({"key": key, "reason": "blacklisted_failure_pattern"})
+                continue
+
+            variants = build_alpha_variants(
+                field_id=field.get("field_id", ""),
+                strategy_id=strategy_id,
+                dataset_id=field.get("dataset_id", ""),
+                field_type=field.get("type") or "MATRIX",
+                max_variants=8,
+            )
+            if variants.get("error"):
+                skipped.append({"key": key, "reason": "variant_error", "error": variants.get("error")})
+                continue
+
+            expressions = variants.get("alpha_expressions") or []
+            if len(expressions) != 8:
+                skipped.append({"key": key, "reason": "invalid_variant_count", "variant_count": len(expressions)})
+                continue
+
+            duplicate_hashes = _duplicate_expression_hashes(state, expressions)
+            if duplicate_hashes:
+                skipped.append({
+                    "key": key,
+                    "reason": "duplicate_expression",
+                    "duplicate_hashes": duplicate_hashes[:5],
+                })
+                continue
+
+            local_operator_names = set(state.get("operator_names") or [])
+            missing_operators = [
+                name for name in variants.get("required_operators", [])
+                if local_operator_names and name not in local_operator_names
+            ]
+            if missing_operators:
+                skipped.append({
+                    "key": key,
+                    "reason": "missing_operators",
+                    "missing_operators": missing_operators,
+                })
+                continue
+
+            score = _score_preview_candidate(
+                context=score_context,
+                field=field,
+                strategy_id=strategy_id,
+                field_type=field.get("type") or "",
+                operator_cache_available=bool(local_operator_names),
+            )
+            planned_keys.add(key)
+            item = {
+                "order": len(batches) + 1,
+                "key": key,
+                "dataset_id": field.get("dataset_id", ""),
+                "field_id": field.get("field_id", ""),
+                "field_name": field.get("name", ""),
+                "field_type": field.get("type") or "",
+                "strategy_id": strategy_id,
+                "expression_count": len(expressions),
+                "required_operators": variants.get("required_operators", []),
+                "operator_check": "checked_local_cache" if local_operator_names else "skipped_no_local_operator_cache",
+                "priority_score": score["score"],
+                "priority_reasons": score["reasons"],
+                "risk_flags": score["risk_flags"],
+                "settings_profile": config.get("settings_profile", "balanced"),
+                "reason": "next_unsubmitted_non_blacklisted_non_duplicate_candidate",
+            }
+            if include_expressions:
+                item["expressions"] = expressions
+            batches.append(item)
+
+        field_index += 1
+        strategy_index = 0
+
+    result = {
+        "success": True,
+        "state_path": str(path),
+        "output_path": output_path,
+        "generated_count": len(batches),
+        "requested_count": max_batches,
+        "batches": batches,
+        "skipped": skipped[:100],
+        "state": _public_state(state),
+    }
+    if output_path:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    return result
+
+
+def prime_alpha_research_run(
+    state_path: Optional[str] = None,
+    max_field_candidate_count: int = 200,
+    max_discovery_rounds: int = 20,
+    refresh_operator_cache: bool = False,
+) -> Dict[str, Any]:
+    """Populate local run state with operators, datasets, and fields without submitting simulations."""
+    path = _resolve_state_path(state_path)
+    if not path.exists():
+        return {"success": False, "error": f"Research run state not found: {path}", "state_path": str(path)}
+
+    state = _load_state(path)
+    actions: List[Dict[str, Any]] = []
+    if refresh_operator_cache:
+        state.pop("operator_names", None)
+
+    before_operator_count = len(state.get("operator_names") or [])
+    operator_names = _available_operator_names(state)
+    actions.append({
+        "type": "operator_cache",
+        "before_count": before_operator_count,
+        "after_count": len(operator_names),
+        "refreshed": refresh_operator_cache,
+    })
+
+    before_dataset_count = len(state.get("datasets") or [])
+    _ensure_datasets(state)
+    actions.append({
+        "type": "dataset_discovery",
+        "before_count": before_dataset_count,
+        "after_count": len(state.get("datasets") or []),
+    })
+
+    previous_field_count = len(state.get("field_candidates") or [])
+    rounds = 0
+    while len(state.get("field_candidates") or []) < max_field_candidate_count and rounds < max_discovery_rounds:
+        before_round_count = len(state.get("field_candidates") or [])
+        before_dataset_cursor = int(state.get("dataset_cursor") or 0)
+        _ensure_field_candidates(state)
+        rounds += 1
+        after_round_count = len(state.get("field_candidates") or [])
+        after_dataset_cursor = int(state.get("dataset_cursor") or 0)
+        if after_round_count == before_round_count and after_dataset_cursor == before_dataset_cursor:
+            break
+
+    state["updated_at"] = _now()
+    _log_event(state, "prime", {
+        "actions": actions,
+        "field_candidates_before": previous_field_count,
+        "field_candidates_after": len(state.get("field_candidates") or []),
+        "rounds": rounds,
+    })
+    _save_state(path, state)
+    return {
+        "success": True,
+        "state_path": str(path),
+        "actions": actions,
+        "operator_count": len(state.get("operator_names") or []),
+        "dataset_count": len(state.get("datasets") or []),
+        "field_candidate_count": len(state.get("field_candidates") or []),
+        "field_candidates_added": len(state.get("field_candidates") or []) - previous_field_count,
+        "rounds": rounds,
+        "state": _public_state(state),
+    }
+
+
+def export_alpha_candidate_report(
+    output_path: str = "alpha_research/candidate_report.json",
+    state_path: Optional[str] = None,
+    preview_batches: int = 100,
+    min_priority_score: int = 50,
+) -> Dict[str, Any]:
+    """Export a local candidate-pool report from run state and preview scoring."""
+    path = _resolve_state_path(state_path)
+    if not path.exists():
+        return {"success": False, "error": f"Research run state not found: {path}", "state_path": str(path)}
+
+    state = _load_state(path)
+    fields = state.get("field_candidates") or []
+    datasets: Dict[str, Dict[str, Any]] = {}
+    field_types: Dict[str, int] = {}
+    for field in fields:
+        dataset_id = str(field.get("dataset_id") or "")
+        field_type = str(field.get("type") or "unknown")
+        item = datasets.setdefault(dataset_id, {"field_count": 0, "field_types": {}})
+        item["field_count"] += 1
+        item["field_types"][field_type] = item["field_types"].get(field_type, 0) + 1
+        field_types[field_type] = field_types.get(field_type, 0) + 1
+
+    preview = preview_alpha_research_batches(
+        max_batches=preview_batches,
+        state_path=str(path),
+        include_expressions=False,
+    )
+    preview_items = preview.get("batches") or []
+    score_buckets = {"high": 0, "medium": 0, "low": 0}
+    risk_flags: Dict[str, int] = {}
+    template_counts: Dict[str, int] = {}
+    dataset_preview_counts: Dict[str, int] = {}
+    for item in preview_items:
+        score = int(item.get("priority_score") or 0)
+        if score >= 70:
+            score_buckets["high"] += 1
+        elif score >= min_priority_score:
+            score_buckets["medium"] += 1
+        else:
+            score_buckets["low"] += 1
+        dataset_id = str(item.get("dataset_id") or "")
+        dataset_preview_counts[dataset_id] = dataset_preview_counts.get(dataset_id, 0) + 1
+        template = str(item.get("strategy_id") or "unknown")
+        template_counts[template] = template_counts.get(template, 0) + 1
+        for flag in item.get("risk_flags") or []:
+            risk_flags[flag] = risk_flags.get(flag, 0) + 1
+
+    recommendations = []
+    if not fields:
+        recommendations.append({
+            "action": "prime",
+            "reason": "No local field candidates are available.",
+            "command": "python scripts/alpha_research_runner.py prime --max-field-candidate-count 200",
+        })
+    if score_buckets["high"] == 0 and preview_items:
+        recommendations.append({
+            "action": "adapt_or_prime",
+            "reason": "No high-priority preview batches are available.",
+            "command": "python scripts/alpha_research_runner.py adapt",
+        })
+    if risk_flags.get("operator_cache_missing"):
+        recommendations.append({
+            "action": "refresh_operator_cache",
+            "reason": "Preview scoring could not check operator availability from local cache.",
+            "command": "python scripts/alpha_research_runner.py prime --refresh-operator-cache",
+        })
+    if len(datasets) < 5 and fields:
+        recommendations.append({
+            "action": "increase_dataset_diversity",
+            "reason": "Candidate fields are concentrated in fewer than 5 datasets.",
+            "command": "python scripts/alpha_research_runner.py start --overwrite --data-type MATRIX --data-type VECTOR",
+        })
+
+    report = {
+        "generated_at": _now(),
+        "state_path": str(path),
+        "field_candidate_count": len(fields),
+        "dataset_count": len(datasets),
+        "field_types": field_types,
+        "datasets": datasets,
+        "preview_requested": preview_batches,
+        "preview_generated": len(preview_items),
+        "min_priority_score": min_priority_score,
+        "score_buckets": score_buckets,
+        "risk_flags": dict(sorted(risk_flags.items(), key=lambda item: (-item[1], item[0]))),
+        "template_preview_counts": dict(sorted(template_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "dataset_preview_counts": dict(sorted(dataset_preview_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "preview": preview_items,
+        "recommendations": recommendations,
+    }
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    return {
+        "success": True,
+        "report_path": str(out),
+        "field_candidate_count": len(fields),
+        "dataset_count": len(datasets),
+        "preview_generated": len(preview_items),
+        "score_buckets": score_buckets,
+        "recommendations": recommendations,
+        "report": report,
+    }
+
+
+def export_alpha_research_progress_report(
+    output_path: str = "alpha_research/progress_report.json",
+    state_path: Optional[str] = None,
+    ledger_path: Optional[str] = None,
+    max_preview_batches: int = 5,
+) -> Dict[str, Any]:
+    """Export a local progress report with blockers and recommended next commands."""
+    path = _resolve_state_path(state_path)
+    state_exists = path.exists()
+    state: Dict[str, Any] = {}
+    config: Dict[str, Any] = {}
+    if state_exists:
+        state = _load_state(path)
+        config = state.get("config") or {}
+
+    resolved_ledger = ledger_path or config.get("ledger_path") or "alpha_research/ledger.jsonl"
+    min_sharpe = float(config.get("min_sharpe", 1.0))
+    target_count = int(config.get("target_count", 100))
+    require_submission_pass = bool(config.get("require_submission_pass", True))
+
+    status = get_alpha_research_run_status(state_path=str(path)) if state_exists else {
+        "exists": False,
+        "state_path": str(path),
+    }
+    audit = audit_alpha_research_completion(
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=True,
+        ledger_path=resolved_ledger,
+    )
+    diagnosis = diagnose_alpha_research_ledger(
+        min_sharpe=min_sharpe,
+        ledger_path=resolved_ledger,
+        target_count=target_count,
+    )
+    gate_diagnosis = analyze_submission_gate_failures(
+        min_sharpe=min_sharpe,
+        ledger_path=resolved_ledger,
+    )
+    preview: Dict[str, Any] = {"success": False, "reason": "No run state exists."}
+    if state_exists:
+        preview = preview_alpha_research_batches(
+            max_batches=max_preview_batches,
+            state_path=str(path),
+            include_expressions=False,
+        )
+
+    next_actions = _progress_next_actions(
+        state_exists=state_exists,
+        status=status,
+        audit=audit,
+        diagnosis=diagnosis,
+        gate_diagnosis=gate_diagnosis,
+        preview=preview,
+        state_path=str(path),
+        ledger_path=resolved_ledger,
+    )
+    report = {
+        "generated_at": _now(),
+        "state_path": str(path),
+        "ledger_path": resolved_ledger,
+        "target_count": target_count,
+        "min_sharpe": min_sharpe,
+        "require_submission_pass": require_submission_pass,
+        "complete": bool(audit.get("achieved")),
+        "status": status,
+        "audit": audit,
+        "diagnosis": {
+            "categories": diagnosis.get("categories"),
+            "recommendations": diagnosis.get("recommendations"),
+            "top_submission_failures": diagnosis.get("submission_failures"),
+        },
+        "submission_gate": {
+            "categories": gate_diagnosis.get("categories"),
+            "submission_failure_reasons": gate_diagnosis.get("submission_failure_reasons"),
+            "prefer_datasets": gate_diagnosis.get("prefer_datasets"),
+            "avoid_datasets": gate_diagnosis.get("avoid_datasets"),
+            "prefer_templates": gate_diagnosis.get("prefer_templates"),
+            "avoid_templates": gate_diagnosis.get("avoid_templates"),
+            "recommendations": gate_diagnosis.get("recommendations"),
+        },
+        "preview": {
+            "success": preview.get("success"),
+            "generated_count": preview.get("generated_count", 0),
+            "reason": preview.get("reason"),
+            "batches": preview.get("batches", []),
+            "skipped": preview.get("skipped", []),
+        },
+        "next_actions": next_actions,
+    }
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    return {
+        "success": True,
+        "report_path": str(out),
+        "complete": report["complete"],
+        "qualified_count": audit.get("qualified_count", 0),
+        "remaining_to_target": audit.get("remaining_to_target", target_count),
+        "next_actions": next_actions,
+        "report": report,
+    }
+
+
+def control_alpha_research_run(
+    action: str,
+    state_path: Optional[str] = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Pause, resume, stop, or reactivate a resumable alpha research run."""
+    path = _resolve_state_path(state_path)
+    state = _load_state(path)
+    normalized = action.strip().lower()
+    valid_actions = {"pause", "resume", "stop", "reactivate"}
+    if normalized not in valid_actions:
+        return {
+            "success": False,
+            "error": f"Unsupported action: {action}",
+            "valid_actions": sorted(valid_actions),
+            "state": _public_state(state),
+        }
+
+    previous = state.get("status") or "unknown"
+    new_status = previous
+    if normalized == "pause":
+        if previous == "stopped":
+            return {
+                "success": False,
+                "error": "Stopped runs cannot be paused. Use action='reactivate' first.",
+                "state": _public_state(state),
+            }
+        if previous != "target_reached":
+            new_status = "paused"
+    elif normalized == "resume":
+        if previous != "paused":
+            return {
+                "success": False,
+                "error": f"Only paused runs can be resumed; current status is {previous}.",
+                "state": _public_state(state),
+            }
+        new_status = "active"
+    elif normalized == "stop":
+        if previous != "target_reached":
+            new_status = "stopped"
+    elif normalized == "reactivate":
+        if previous not in ("paused", "stopped"):
+            return {
+                "success": False,
+                "error": f"Only paused or stopped runs can be reactivated; current status is {previous}.",
+                "state": _public_state(state),
+            }
+        new_status = "active"
+
+    now = _now()
+    state["status"] = new_status
+    state["updated_at"] = now
+    state.setdefault("control_history", []).append({
+        "action": normalized,
+        "previous_status": previous,
+        "new_status": new_status,
+        "reason": reason,
+        "timestamp": now,
+    })
+    _log_event(state, "run_control", {
+        "action": normalized,
+        "previous_status": previous,
+        "new_status": new_status,
+        "reason": reason,
+    })
+    _save_state(path, state)
+    return {
+        "success": True,
+        "action": normalized,
+        "previous_status": previous,
+        "new_status": new_status,
+        "state_path": str(path),
+        "state": _public_state(state),
+    }
+
+
 def adapt_alpha_research_run(
     state_path: Optional[str] = None,
     reset_candidates: bool = True,
@@ -439,6 +983,15 @@ def adapt_alpha_research_run(
         min_sharpe=float(config.get("min_sharpe", 1.0)),
         ledger_path=config.get("ledger_path"),
         target_count=int(config.get("target_count", 100)),
+    )
+    from brain_mcp.research import analyze_submission_gate_failures
+    gate_diagnosis = analyze_submission_gate_failures(
+        min_sharpe=float(config.get("min_sharpe", 1.0)),
+        ledger_path=config.get("ledger_path"),
+    )
+    diagnosis["submission_gate_diagnosis"] = gate_diagnosis
+    diagnosis["recommendations"] = list(diagnosis.get("recommendations") or []) + list(
+        gate_diagnosis.get("recommendations") or []
     )
 
     applied: List[Dict[str, Any]] = []
@@ -457,11 +1010,31 @@ def adapt_alpha_research_run(
             config["settings_profile"] = suggested
             applied.append({"action": action, "from": old, "to": suggested})
 
+        elif action in ("reduce_turnover", "increase_activity"):
+            old = config.get("settings_profile", "balanced")
+            suggested = recommendation.get("suggested_profile") or old
+            config["settings_profile"] = suggested
+            applied.append({"action": action, "from": old, "to": suggested})
+
         elif action in ("exploit_datasets",):
             dataset_ids = recommendation.get("dataset_ids") or []
             if dataset_ids:
                 _prioritize_datasets(state, dataset_ids)
                 applied.append({"action": action, "dataset_ids": dataset_ids})
+
+        elif action == "exploit_submission_pass_rates":
+            dataset_ids = recommendation.get("prefer_datasets") or []
+            strategy_ids = recommendation.get("prefer_templates") or []
+            if dataset_ids:
+                _prioritize_datasets(state, dataset_ids)
+            if strategy_ids:
+                _prioritize_strategies(state, strategy_ids)
+            if dataset_ids or strategy_ids:
+                applied.append({
+                    "action": action,
+                    "dataset_ids": dataset_ids,
+                    "strategy_ids": strategy_ids,
+                })
 
         elif action in ("exploit_templates", "change_templates", "flip_direction"):
             strategy_ids = recommendation.get("strategy_ids") or []
@@ -758,6 +1331,13 @@ def finalize_alpha_research_results(
     report_path: str = "alpha_research/qualified_alpha_report.md",
     csv_path: str = "alpha_research/qualified_alphas.csv",
     evidence_path: str = "alpha_research/qualified_alpha_evidence.json",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    submission_report_path: str = "alpha_research/submission_report.json",
+    submission_report_markdown_path: str = "alpha_research/submission_report.md",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
     completion_marker_path: str = "alpha_research/COMPLETED.json",
     min_sharpe: float = 1.0,
     target_count: int = 100,
@@ -813,6 +1393,37 @@ def finalize_alpha_research_results(
         require_unique_expression=require_unique_expression,
         ledger_path=final_ledger_path,
     )
+    manifest = export_alpha_completion_manifest(
+        output_path=manifest_path,
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=final_ledger_path,
+    )
+    queue = export_alpha_submission_queue(
+        output_path=queue_path,
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=final_ledger_path,
+    )
+    dataset_lineage = export_alpha_dataset_lineage_report(
+        output_path=dataset_lineage_path,
+        markdown_path=dataset_lineage_markdown_path,
+        ledger_path=final_ledger_path,
+        min_sharpe=min_sharpe,
+        require_submission_pass=require_submission_pass,
+        target_count=target_count,
+    )
+    submission_report = export_alpha_submission_report(
+        output_path=submission_report_path,
+        markdown_path=submission_report_markdown_path,
+        queue_path=queue_path,
+        submission_log_path=submission_log_path,
+        target_count=target_count,
+    )
     completion_marker = {}
     if audit.get("achieved") is True:
         completion_marker = _write_completion_marker(
@@ -821,6 +1432,10 @@ def finalize_alpha_research_results(
             report_path=report_path,
             csv_path=csv_path,
             evidence_path=evidence_path,
+            manifest_path=manifest_path,
+            queue_path=queue_path,
+            dataset_lineage_path=dataset_lineage_path,
+            submission_report_path=submission_report_path,
             audit=audit,
         )
     return {
@@ -832,6 +1447,10 @@ def finalize_alpha_research_results(
         "report": report,
         "csv": csv_result,
         "evidence": evidence,
+        "manifest": manifest,
+        "queue": queue,
+        "dataset_lineage": dataset_lineage,
+        "submission_report": submission_report,
         "completion_marker": completion_marker,
         "final_ledger_path": final_ledger_path,
     }
@@ -840,12 +1459,17 @@ def finalize_alpha_research_results(
 def check_alpha_research_completion_status(
     completion_marker_path: str = "alpha_research/COMPLETED.json",
     final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    require_submitted: bool = False,
     min_sharpe: float = 1.0,
     target_count: int = 100,
     require_submission_pass: bool = True,
     require_unique_expression: bool = True,
 ) -> Dict[str, Any]:
-    """Check whether local evidence proves the alpha research objective complete."""
+    """Check whether local marker, manifest, and final ledger prove completion."""
     marker_path = Path(completion_marker_path)
     marker = {}
     marker_exists = marker_path.exists()
@@ -855,6 +1479,36 @@ def check_alpha_research_completion_status(
         except json.JSONDecodeError as exc:
             marker = {"error": f"Invalid completion marker JSON: {exc}"}
 
+    resolved_manifest_path = marker.get("manifest_path") or manifest_path
+    manifest_file = Path(resolved_manifest_path)
+    manifest = {}
+    manifest_exists = manifest_file.exists()
+    if manifest_exists:
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            manifest = {"error": f"Invalid completion manifest JSON: {exc}"}
+
+    resolved_queue_path = marker.get("queue_path") or queue_path
+    queue_file = Path(resolved_queue_path)
+    queue = {}
+    queue_exists = queue_file.exists()
+    if queue_exists:
+        try:
+            queue = json.loads(queue_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            queue = {"error": f"Invalid submission queue JSON: {exc}"}
+
+    resolved_dataset_lineage_path = marker.get("dataset_lineage_path") or dataset_lineage_path
+    dataset_lineage_file = Path(resolved_dataset_lineage_path)
+    dataset_lineage = {}
+    dataset_lineage_exists = dataset_lineage_file.exists()
+    if dataset_lineage_exists:
+        try:
+            dataset_lineage = json.loads(dataset_lineage_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            dataset_lineage = {"error": f"Invalid dataset lineage JSON: {exc}"}
+
     audit = audit_alpha_research_completion(
         min_sharpe=min_sharpe,
         target_count=target_count,
@@ -862,12 +1516,99 @@ def check_alpha_research_completion_status(
         require_unique_expression=require_unique_expression,
         ledger_path=final_ledger_path,
     )
-    complete = bool(marker_exists and marker.get("achieved") is True and audit.get("achieved") is True)
+    try:
+        manifest_qualified_count = int(manifest.get("qualified_count") or 0)
+    except (TypeError, ValueError):
+        manifest_qualified_count = 0
+    try:
+        manifest_target_count = int(manifest.get("requirements", {}).get("target_count") or manifest.get("target_count") or 0)
+    except (TypeError, ValueError):
+        manifest_target_count = 0
+    try:
+        manifest_remaining = int(manifest.get("remaining_to_target") or 0)
+    except (TypeError, ValueError):
+        manifest_remaining = target_count
+    manifest_ok = bool(
+        manifest_exists
+        and manifest.get("achieved") is True
+        and manifest_qualified_count >= target_count
+        and manifest_target_count == target_count
+        and manifest_remaining == 0
+    )
+    try:
+        queue_count = int(queue.get("queue_count") or 0)
+    except (TypeError, ValueError):
+        queue_count = 0
+    try:
+        queue_target_count = int(queue.get("target_count") or 0)
+    except (TypeError, ValueError):
+        queue_target_count = 0
+    try:
+        queue_remaining = int(queue.get("remaining_to_target") or 0)
+    except (TypeError, ValueError):
+        queue_remaining = target_count
+    queue_ok = bool(
+        queue_exists
+        and queue.get("achieved") is True
+        and queue_count >= target_count
+        and queue_target_count == target_count
+        and queue_remaining == 0
+    )
+    try:
+        dataset_lineage_counted = int(dataset_lineage.get("counted_count") or 0)
+    except (TypeError, ValueError):
+        dataset_lineage_counted = 0
+    try:
+        dataset_lineage_target = int(dataset_lineage.get("target_count") or 0)
+    except (TypeError, ValueError):
+        dataset_lineage_target = 0
+    try:
+        dataset_lineage_missing = int(dataset_lineage.get("missing_dataset_count") or 0)
+    except (TypeError, ValueError):
+        dataset_lineage_missing = target_count
+    dataset_lineage_ok = bool(
+        dataset_lineage_exists
+        and dataset_lineage_counted >= target_count
+        and dataset_lineage_target == target_count
+        and dataset_lineage_missing == 0
+    )
+    submission_status: Dict[str, Any] = {}
+    submission_ok = True
+    if require_submitted:
+        submission_status = check_alpha_submission_queue_status(
+            queue_path=resolved_queue_path,
+            submission_log_path=submission_log_path,
+            target_count=target_count,
+        )
+        submission_ok = bool(submission_status.get("complete") is True)
+    complete = bool(
+        marker_exists
+        and marker.get("achieved") is True
+        and audit.get("achieved") is True
+        and manifest_ok
+        and queue_ok
+        and dataset_lineage_ok
+        and submission_ok
+    )
     missing = []
     if not marker_exists:
         missing.append("completion_marker")
+    if not manifest_exists:
+        missing.append("completion_manifest")
+    if not queue_exists:
+        missing.append("submission_queue")
+    if not dataset_lineage_exists:
+        missing.append("dataset_lineage")
     if audit.get("achieved") is not True:
         missing.append("passing_final_ledger_audit")
+    if manifest_exists and not manifest_ok:
+        missing.append("passing_completion_manifest")
+    if queue_exists and not queue_ok:
+        missing.append("passing_submission_queue")
+    if dataset_lineage_exists and not dataset_lineage_ok:
+        missing.append("passing_dataset_lineage")
+    if require_submitted and not submission_ok:
+        missing.append("passing_submission_log")
 
     return {
         "success": True,
@@ -876,13 +1617,138 @@ def check_alpha_research_completion_status(
         "completion_marker_path": completion_marker_path,
         "completion_marker_exists": marker_exists,
         "completion_marker": marker,
+        "manifest_path": resolved_manifest_path,
+        "manifest_exists": manifest_exists,
+        "manifest": manifest,
+        "manifest_ok": manifest_ok,
+        "queue_path": resolved_queue_path,
+        "queue_exists": queue_exists,
+        "queue": queue,
+        "queue_ok": queue_ok,
+        "dataset_lineage_path": resolved_dataset_lineage_path,
+        "dataset_lineage_exists": dataset_lineage_exists,
+        "dataset_lineage": dataset_lineage,
+        "dataset_lineage_ok": dataset_lineage_ok,
+        "submission_log_path": submission_log_path,
+        "require_submitted": require_submitted,
+        "submission_ok": submission_ok,
+        "submission_status": submission_status,
         "final_ledger_path": final_ledger_path,
         "audit": audit,
     }
 
 
+def audit_alpha_evidence_package(
+    final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    report_path: str = "alpha_research/qualified_alpha_report.md",
+    csv_path: str = "alpha_research/qualified_alphas.csv",
+    evidence_path: str = "alpha_research/qualified_alpha_evidence.json",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    submission_report_path: str = "alpha_research/submission_report.json",
+    submission_report_markdown_path: str = "alpha_research/submission_report.md",
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+) -> Dict[str, Any]:
+    """Audit local final evidence package files and key count consistency."""
+    paths = {
+        "final_ledger": final_ledger_path,
+        "report": report_path,
+        "csv": csv_path,
+        "evidence": evidence_path,
+        "manifest": manifest_path,
+        "queue": queue_path,
+        "dataset_lineage": dataset_lineage_path,
+        "dataset_lineage_markdown": dataset_lineage_markdown_path,
+        "submission_report": submission_report_path,
+        "submission_report_markdown": submission_report_markdown_path,
+    }
+    missing_files = [name for name, item in paths.items() if not Path(item).exists()]
+    invalid_files: List[Dict[str, Any]] = []
+    payloads: Dict[str, Any] = {}
+    for name in ("evidence", "manifest", "queue", "dataset_lineage", "submission_report"):
+        path = Path(paths[name])
+        if not path.exists():
+            continue
+        try:
+            payloads[name] = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            invalid_files.append({"name": name, "path": str(path), "error": str(exc)})
+
+    audit = audit_alpha_research_completion(
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=True,
+        ledger_path=final_ledger_path,
+    )
+    mismatches = []
+    expected_qualified = int(audit.get("qualified_count") or 0)
+    checks = {
+        "evidence": payloads.get("evidence", {}).get("evidence_count"),
+        "manifest": payloads.get("manifest", {}).get("qualified_count"),
+        "queue": payloads.get("queue", {}).get("queue_count"),
+        "dataset_lineage": payloads.get("dataset_lineage", {}).get("counted_count"),
+    }
+    for name, value in checks.items():
+        if value is None:
+            continue
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            mismatches.append({"name": name, "reason": "non_integer_count", "value": value})
+            continue
+        if count < target_count and expected_qualified >= target_count:
+            mismatches.append({
+                "name": name,
+                "reason": "count_below_target",
+                "count": count,
+                "target_count": target_count,
+            })
+
+    manifest = payloads.get("manifest") or {}
+    queue = payloads.get("queue") or {}
+    lineage = payloads.get("dataset_lineage") or {}
+    if manifest and manifest.get("achieved") is not True:
+        mismatches.append({"name": "manifest", "reason": "manifest_not_achieved"})
+    if queue and queue.get("achieved") is not True:
+        mismatches.append({"name": "queue", "reason": "queue_not_achieved"})
+    if lineage and int(lineage.get("missing_dataset_count") or 0) != 0:
+        mismatches.append({
+            "name": "dataset_lineage",
+            "reason": "missing_dataset_evidence",
+            "missing_dataset_count": lineage.get("missing_dataset_count"),
+        })
+
+    complete = bool(
+        not missing_files
+        and not invalid_files
+        and not mismatches
+        and audit.get("achieved") is True
+    )
+    next_commands = []
+    if missing_files or invalid_files or mismatches:
+        next_commands.append("python scripts/alpha_research_runner.py finalize")
+        next_commands.append("python scripts/alpha_research_runner.py completion-status")
+
+    return {
+        "success": True,
+        "complete": complete,
+        "paths": paths,
+        "missing_files": missing_files,
+        "invalid_files": invalid_files,
+        "mismatches": mismatches,
+        "audit": audit,
+        "next_commands": next_commands,
+    }
+
+
 def prepare_qualified_alphas_from_ledger(
     ledger_path: str = "alpha_research/ledger.final.jsonl",
+    queue_path: Optional[str] = "alpha_research/submission_queue.json",
     min_sharpe: float = 1.0,
     max_records: int = 100,
     require_submission_pass: bool = True,
@@ -892,7 +1758,8 @@ def prepare_qualified_alphas_from_ledger(
     apply_changes: bool = False,
 ) -> Dict[str, Any]:
     """Prepare qualified alphas with names/tags for review or later submission."""
-    records = _read_jsonl_local(Path(ledger_path))
+    queue_records, using_queue = _records_from_submission_queue(queue_path)
+    records = queue_records if using_queue else _read_jsonl_local(Path(ledger_path))
     prepared: List[Dict[str, Any]] = []
     skipped = 0
     seen_alpha_ids = set()
@@ -941,6 +1808,7 @@ def prepare_qualified_alphas_from_ledger(
         )
         prepared_item = {
             "alpha_id": alpha_id,
+            "queue_rank": record.get("queue_rank"),
             "name": name,
             "tags": tags,
             "color": color,
@@ -970,6 +1838,8 @@ def prepare_qualified_alphas_from_ledger(
     return {
         "success": True,
         "ledger_path": ledger_path,
+        "queue_path": queue_path,
+        "selection_source": "submission_queue" if using_queue else "ledger",
         "apply_changes": apply_changes,
         "prepared_count": len(prepared),
         "skipped_count": skipped,
@@ -979,16 +1849,22 @@ def prepare_qualified_alphas_from_ledger(
 
 def submit_qualified_alphas_from_ledger(
     ledger_path: str = "alpha_research/ledger.final.jsonl",
+    queue_path: Optional[str] = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
     min_sharpe: float = 1.0,
     max_records: int = 100,
     require_submission_pass: bool = True,
     apply_submit: bool = False,
+    force_resubmit: bool = False,
 ) -> Dict[str, Any]:
     """Submit qualified alphas from a final ledger; dry-run unless apply_submit=True."""
-    records = _read_jsonl_local(Path(ledger_path))
+    queue_records, using_queue = _records_from_submission_queue(queue_path)
+    records = queue_records if using_queue else _read_jsonl_local(Path(ledger_path))
     candidates: List[Dict[str, Any]] = []
     skipped = 0
+    already_submitted = 0
     seen_alpha_ids = set()
+    submitted_alpha_ids = set() if force_resubmit else _successful_submission_alpha_ids(Path(submission_log_path))
 
     for record in records:
         if len(candidates) >= max_records:
@@ -1011,9 +1887,13 @@ def submit_qualified_alphas_from_ledger(
         if require_submission_pass and not _record_passed_locally(record):
             skipped += 1
             continue
+        if alpha_id in submitted_alpha_ids:
+            already_submitted += 1
+            continue
 
         item = {
             "alpha_id": alpha_id,
+            "queue_rank": record.get("queue_rank"),
             "dataset": _first_dataset(record),
             "template": str(record.get("source_template") or "unknown"),
             "sharpe": sharpe,
@@ -1023,18 +1903,178 @@ def submit_qualified_alphas_from_ledger(
             from brain_mcp.client import brain_client
 
             brain_client.ensure_authenticated()
-            result = brain_client.submit_alpha(alpha_id)
-            item["submitted"] = True
-            item["result"] = result
+            log_entry = {
+                "attempted_at": _now(),
+                "alpha_id": alpha_id,
+                "queue_rank": record.get("queue_rank"),
+                "dataset": item["dataset"],
+                "template": item["template"],
+                "sharpe": sharpe,
+                "submission_log_path": submission_log_path,
+            }
+            try:
+                result = brain_client.submit_alpha(alpha_id)
+                success = not (isinstance(result, dict) and result.get("error"))
+                item["submitted"] = success
+                item["result"] = result
+                log_entry["status"] = "submitted" if success else "error"
+                log_entry["result"] = result
+                if success:
+                    submitted_alpha_ids.add(alpha_id)
+                else:
+                    item["error"] = result.get("error") if isinstance(result, dict) else "submit_alpha returned an error"
+            except Exception as exc:
+                item["submitted"] = False
+                item["error"] = str(exc)
+                log_entry["status"] = "error"
+                log_entry["error"] = str(exc)
+            _append_jsonl_local(Path(submission_log_path), [log_entry])
         candidates.append(item)
 
     return {
         "success": True,
         "ledger_path": ledger_path,
+        "queue_path": queue_path,
+        "submission_log_path": submission_log_path,
+        "selection_source": "submission_queue" if using_queue else "ledger",
         "apply_submit": apply_submit,
+        "force_resubmit": force_resubmit,
         "candidate_count": len(candidates),
         "skipped_count": skipped,
+        "already_submitted_count": already_submitted,
         "candidates": candidates,
+    }
+
+
+def check_alpha_submission_queue_status(
+    queue_path: str = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Compare the fixed submission queue with the submission attempt log."""
+    queue_records, queue_exists = _records_from_submission_queue(queue_path)
+    if not queue_exists:
+        return {
+            "success": False,
+            "error": f"Submission queue not found or invalid: {queue_path}",
+            "queue_path": queue_path,
+            "submission_log_path": submission_log_path,
+        }
+
+    logs = _read_jsonl_local(Path(submission_log_path))
+    latest_by_alpha: Dict[str, Dict[str, Any]] = {}
+    attempt_counts: Dict[str, int] = {}
+    for entry in logs:
+        alpha_id = str(entry.get("alpha_id") or "").strip()
+        if not alpha_id:
+            continue
+        attempt_counts[alpha_id] = attempt_counts.get(alpha_id, 0) + 1
+        latest_by_alpha[alpha_id] = entry
+
+    submitted = []
+    failed = []
+    pending = []
+    for record in queue_records:
+        alpha_id = str(record.get("alpha_id") or "").strip()
+        latest = latest_by_alpha.get(alpha_id)
+        item = {
+            "alpha_id": alpha_id,
+            "queue_rank": record.get("queue_rank"),
+            "dataset": _first_dataset(record),
+            "template": str(record.get("source_template") or "unknown"),
+            "sharpe": (record.get("metrics") or {}).get("sharpe"),
+            "attempt_count": attempt_counts.get(alpha_id, 0),
+        }
+        if not latest:
+            pending.append(item)
+            continue
+        status = latest.get("status")
+        item["last_status"] = status
+        item["last_attempted_at"] = latest.get("attempted_at")
+        if status == "submitted":
+            submitted.append(item)
+        else:
+            item["error"] = latest.get("error") or latest.get("result")
+            failed.append(item)
+
+    complete = bool(
+        len(queue_records) >= target_count
+        and len(submitted) >= target_count
+        and not failed
+        and not pending
+    )
+    next_actions = []
+    if complete:
+        next_actions.append({
+            "action": "completion_status",
+            "reason": "Submission queue has enough successful submission log entries.",
+            "command": "python scripts/alpha_research_runner.py completion-status",
+        })
+    elif failed or pending:
+        next_actions.append({
+            "action": "resume_submit",
+            "reason": "Submit pending or previously failed queued alpha ids.",
+            "command": (
+                "python scripts/alpha_research_runner.py submit-qualified --apply "
+                f"--queue-path {queue_path} --submission-log-path {submission_log_path}"
+            ),
+        })
+
+    return {
+        "success": True,
+        "complete": complete,
+        "queue_path": queue_path,
+        "submission_log_path": submission_log_path,
+        "target_count": target_count,
+        "queue_count": len(queue_records),
+        "submitted_count": len(submitted),
+        "failed_count": len(failed),
+        "pending_count": len(pending),
+        "submitted": submitted,
+        "failed": failed,
+        "pending": pending,
+        "next_actions": next_actions,
+    }
+
+
+def export_alpha_submission_report(
+    output_path: str = "alpha_research/submission_report.json",
+    markdown_path: Optional[str] = "alpha_research/submission_report.md",
+    queue_path: str = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Export reports comparing queue and submission log."""
+    status = check_alpha_submission_queue_status(
+        queue_path=queue_path,
+        submission_log_path=submission_log_path,
+        target_count=target_count,
+    )
+    report = {
+        "generated_at": _now(),
+        "queue_path": queue_path,
+        "submission_log_path": submission_log_path,
+        "target_count": target_count,
+        "status": status,
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    written_markdown_path = ""
+    if markdown_path:
+        md_path = Path(markdown_path)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(_submission_report_markdown(report), encoding="utf-8")
+        written_markdown_path = str(md_path)
+    return {
+        "success": True,
+        "report_path": str(path),
+        "markdown_path": written_markdown_path,
+        "complete": status.get("complete", False),
+        "submitted_count": status.get("submitted_count", 0),
+        "failed_count": status.get("failed_count", 0),
+        "pending_count": status.get("pending_count", 0),
+        "report": report,
     }
 
 
@@ -1055,6 +2095,8 @@ def run_alpha_research_campaign(
     max_new_batches: int = 1,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     adapt_every: int = 5,
     sleep_seconds: float = 30.0,
     import_existing_pages: int = 5,
@@ -1124,6 +2166,8 @@ def run_alpha_research_campaign(
         max_new_batches=max_new_batches,
         max_pending_batches=max_pending_batches,
         pending_timeout_minutes=pending_timeout_minutes,
+        min_priority_score=min_priority_score,
+        max_low_priority_skips=max_low_priority_skips,
         sleep_seconds=sleep_seconds,
         adapt_every=adapt_every,
         import_existing_first=True,
@@ -1160,6 +2204,8 @@ def run_alpha_research_autopilot(
     max_new_batches: int = 1,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     sleep_seconds: float = 0.0,
     adapt_every: int = 5,
     import_existing_first: bool = True,
@@ -1176,6 +2222,22 @@ def run_alpha_research_autopilot(
     state = _load_state(path)
     config = state.get("config", {})
     actions: List[Dict[str, Any]] = []
+    if state.get("status") in ("paused", "stopped"):
+        actions.append({
+            "type": "control_stop",
+            "iteration": 0,
+            "status": state.get("status"),
+            "reason": f"Autopilot did not start because run status is {state.get('status')}.",
+        })
+        _log_event(state, "autopilot_control_stop", actions[-1])
+        return {
+            "success": True,
+            "state_path": str(path),
+            "iterations_requested": max_iterations,
+            "actions": actions,
+            "final_status": get_alpha_research_run_status(state_path=str(path)),
+            "exports": {},
+        }
 
     if import_existing_first:
         for stage in ("IS", "OS"):
@@ -1215,11 +2277,26 @@ def run_alpha_research_autopilot(
 
     final_status: Dict[str, Any] = {}
     for iteration in range(1, max_iterations + 1):
+        loop_state = _load_state(path)
+        loop_status = loop_state.get("status")
+        if loop_status in ("paused", "stopped"):
+            actions.append({
+                "type": "control_stop",
+                "iteration": iteration,
+                "status": loop_status,
+                "reason": f"Autopilot stopped because run status is {loop_status}.",
+            })
+            _log_event(loop_state, "autopilot_control_stop", actions[-1])
+            final_status = get_alpha_research_run_status(state_path=str(path))
+            break
+
         step_result = step_alpha_research_run(
             max_new_batches=max_new_batches,
             poll_existing=True,
             max_pending_batches=max_pending_batches,
             pending_timeout_minutes=pending_timeout_minutes,
+            min_priority_score=min_priority_score,
+            max_low_priority_skips=max_low_priority_skips,
             state_path=str(path),
         )
         audit = step_result.get("audit") or {}
@@ -1492,6 +2569,17 @@ def _next_batch_candidate(state: Dict[str, Any]) -> Dict[str, Any]:
                 submitted.add(key)
                 continue
 
+            score_context = _preview_score_context(
+                ledger_path=(state.get("config") or {}).get("ledger_path"),
+                min_sharpe=float((state.get("config") or {}).get("min_sharpe", 1.0)),
+            )
+            score = _score_preview_candidate(
+                context=score_context,
+                field=field,
+                strategy_id=strategy_id,
+                field_type=field.get("type") or "",
+                operator_cache_available=bool(state.get("operator_names")),
+            )
             return {
                 "key": key,
                 "dataset_id": field.get("dataset_id", ""),
@@ -1501,6 +2589,9 @@ def _next_batch_candidate(state: Dict[str, Any]) -> Dict[str, Any]:
                 "strategy_id": strategy_id,
                 "expressions": expressions,
                 "required_operators": variants.get("required_operators", []),
+                "priority_score": score["score"],
+                "priority_reasons": score["reasons"],
+                "risk_flags": score["risk_flags"],
             }
 
         state["field_cursor"] += 1
@@ -2031,6 +3122,200 @@ def _prioritize_strategies(state: Dict[str, Any], strategy_ids: List[str]) -> No
     config["strategy_ids"] = _ordered_unique(strategy_ids + current)
 
 
+def _progress_next_actions(
+    state_exists: bool,
+    status: Dict[str, Any],
+    audit: Dict[str, Any],
+    diagnosis: Dict[str, Any],
+    gate_diagnosis: Dict[str, Any],
+    preview: Dict[str, Any],
+    state_path: str,
+    ledger_path: str,
+) -> List[Dict[str, Any]]:
+    actions: List[Dict[str, Any]] = []
+    if audit.get("achieved") is True:
+        actions.append({
+            "priority": 1,
+            "action": "finalize",
+            "reason": "Ledger audit already has enough qualified alphas.",
+            "command": f"python scripts/alpha_research_runner.py finalize --ledger-path {ledger_path}",
+        })
+        actions.append({
+            "priority": 2,
+            "action": "completion_status",
+            "reason": "Verify marker, final ledger, and manifest after finalize.",
+            "command": "python scripts/alpha_research_runner.py completion-status",
+        })
+        actions.append({
+            "priority": 3,
+            "action": "submit_qualified",
+            "reason": "Submit or dry-run submit the final qualified alpha set.",
+            "command": "python scripts/alpha_research_runner.py submit-qualified",
+        })
+        actions.append({
+            "priority": 4,
+            "action": "submission_status",
+            "reason": "Compare the fixed submission queue with the submission attempt log.",
+            "command": "python scripts/alpha_research_runner.py submission-status",
+        })
+        actions.append({
+            "priority": 5,
+            "action": "submission_report",
+            "reason": "Write JSON and Markdown submission audit reports for handoff.",
+            "command": "python scripts/alpha_research_runner.py submission-report",
+        })
+        return actions
+
+    if not state_exists:
+        actions.append({
+            "priority": 1,
+            "action": "start",
+            "reason": "No resumable run state exists.",
+            "command": "python scripts/alpha_research_runner.py start --target-count 100 --min-sharpe 1.0 --data-type MATRIX --data-type VECTOR",
+        })
+        actions.append({
+            "priority": 2,
+            "action": "import_existing",
+            "reason": "Seed the ledger with existing account alphas before new submissions.",
+            "command": "python scripts/alpha_research_runner.py import-existing --stage IS --max-pages 5",
+        })
+        return actions
+
+    run_status = status.get("status")
+    if run_status == "paused":
+        actions.append({
+            "priority": 1,
+            "action": "resume",
+            "reason": "Run is paused; step/autopilot will not submit new simulations.",
+            "command": f"python scripts/alpha_research_runner.py control resume --state-path {state_path}",
+        })
+    elif run_status == "stopped":
+        actions.append({
+            "priority": 1,
+            "action": "reactivate",
+            "reason": "Run is stopped; reactivate before continuing.",
+            "command": f"python scripts/alpha_research_runner.py control reactivate --state-path {state_path}",
+        })
+
+    rejected = audit.get("rejected_counts") or {}
+    if rejected.get("submission_not_passed"):
+        actions.append({
+            "priority": 2,
+            "action": "gate_diagnose",
+            "reason": "Some Sharpe-qualified records are blocked by submission gates.",
+            "command": f"python scripts/alpha_research_runner.py gate-diagnose --ledger-path {ledger_path}",
+        })
+    if rejected.get("missing_dataset"):
+        actions.append({
+            "priority": 2,
+            "action": "backfill_datasets",
+            "reason": "Some records are missing dataset evidence.",
+            "command": f"python scripts/alpha_research_runner.py backfill-datasets --ledger-path {ledger_path}",
+        })
+    if rejected.get("missing_or_low_sharpe") or rejected.get("missing_alpha_id"):
+        actions.append({
+            "priority": 3,
+            "action": "continue_search",
+            "reason": "More completed simulations are needed to produce qualified alpha records.",
+            "command": "python scripts/alpha_research_runner.py step --max-new-batches 1 --max-pending-batches 5",
+        })
+
+    gate_recommendations = gate_diagnosis.get("recommendations") or []
+    if gate_recommendations:
+        actions.append({
+            "priority": 3,
+            "action": "adapt",
+            "reason": "Diagnostics produced search-order or settings recommendations.",
+            "command": f"python scripts/alpha_research_runner.py adapt --state-path {state_path}",
+            "recommendations": gate_recommendations[:5],
+        })
+
+    pending = int(status.get("pending_batches") or 0)
+    if pending:
+        actions.append({
+            "priority": 4,
+            "action": "poll_pending",
+            "reason": "Pending multisimulations exist; poll before submitting too many new batches.",
+            "command": f"python scripts/alpha_research_runner.py step --max-new-batches 0 --state-path {state_path}",
+        })
+
+    if preview.get("generated_count", 0):
+        actions.append({
+            "priority": 5,
+            "action": "preview_then_step",
+            "reason": "There are locally previewable next batches.",
+            "command": f"python scripts/alpha_research_runner.py preview --max-batches 10 --state-path {state_path}",
+        })
+    else:
+        actions.append({
+            "priority": 5,
+            "action": "discover_or_submit",
+            "reason": "No local preview batches are available; a bounded step can discover fields or submit the next batch.",
+            "command": f"python scripts/alpha_research_runner.py step --max-new-batches 1 --max-pending-batches 5 --state-path {state_path}",
+        })
+
+    actions.append({
+        "priority": 6,
+        "action": "manifest",
+        "reason": "Keep a current machine-readable blocker manifest while progressing toward completion.",
+        "command": f"python scripts/alpha_research_runner.py manifest --ledger-path {ledger_path}",
+    })
+    return sorted(actions, key=lambda item: int(item.get("priority") or 999))
+
+
+def _submission_report_markdown(report: Dict[str, Any]) -> str:
+    status = report.get("status") or {}
+    lines = [
+        "# Alpha Submission Report",
+        "",
+        f"- Generated at: {report.get('generated_at')}",
+        f"- Queue: {report.get('queue_path')}",
+        f"- Submission log: {report.get('submission_log_path')}",
+        f"- Complete: {status.get('complete')}",
+        f"- Submitted: {status.get('submitted_count', 0)} / {status.get('target_count', report.get('target_count'))}",
+        f"- Failed: {status.get('failed_count', 0)}",
+        f"- Pending: {status.get('pending_count', 0)}",
+        "",
+    ]
+
+    next_actions = status.get("next_actions") or []
+    if next_actions:
+        lines.extend(["## Next actions", ""])
+        for action in next_actions:
+            lines.append(f"- {action.get('action')}: {action.get('reason')}")
+            if action.get("command"):
+                lines.append(f"  - Command: `{action.get('command')}`")
+        lines.append("")
+
+    for section, records in (
+        ("Failed", status.get("failed") or []),
+        ("Pending", status.get("pending") or []),
+        ("Submitted", status.get("submitted") or []),
+    ):
+        lines.extend([f"## {section}", ""])
+        if not records:
+            lines.extend(["None.", ""])
+            continue
+        lines.extend([
+            "| Rank | Alpha ID | Dataset | Sharpe | Attempts | Last status |",
+            "|---:|---|---|---:|---:|---|",
+        ])
+        for item in records:
+            lines.append(
+                "| {rank} | {alpha_id} | {dataset} | {sharpe} | {attempts} | {status} |".format(
+                    rank=item.get("queue_rank") or "",
+                    alpha_id=item.get("alpha_id") or "",
+                    dataset=item.get("dataset") or "",
+                    sharpe=item.get("sharpe") or "",
+                    attempts=item.get("attempt_count") or 0,
+                    status=item.get("last_status") or "",
+                )
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def _ordered_unique(values: List[str]) -> List[str]:
     seen = set()
     output = []
@@ -2064,6 +3349,170 @@ def _export_completion_artifacts(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _records_from_submission_queue(queue_path: Optional[str]) -> Tuple[List[Dict[str, Any]], bool]:
+    if not queue_path:
+        return [], False
+    path = Path(queue_path)
+    if not path.exists():
+        return [], False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return [], False
+
+    records = []
+    for item in payload.get("queue") or []:
+        alpha_id = str(item.get("alpha_id") or "").strip()
+        if not alpha_id:
+            continue
+        records.append({
+            "alpha_id": alpha_id,
+            "queue_rank": item.get("rank"),
+            "dataset_id": item.get("dataset_id"),
+            "datasets": item.get("datasets") or [],
+            "expression_hash": item.get("expression_hash"),
+            "source_template": item.get("source_template"),
+            "settings": {
+                "settings_profile": item.get("settings_profile"),
+            },
+            "metrics": item.get("metrics") or {},
+            "submission_gate": {
+                "all_passed": bool(item.get("submission_passed")),
+                "failed_checks": [] if item.get("submission_passed") else ["queue_submission_not_passed"],
+            },
+        })
+    return records, True
+
+
+def _preview_score_context(ledger_path: Optional[str], min_sharpe: float) -> Dict[str, Any]:
+    records = _read_jsonl_local(Path(ledger_path or "alpha_research/ledger.jsonl"))
+    dataset_stats: Dict[str, Dict[str, Any]] = {}
+    template_stats: Dict[str, Dict[str, Any]] = {}
+
+    def update(bucket: Dict[str, Dict[str, Any]], key: str, sharpe: Optional[float], passed: bool) -> None:
+        if not key:
+            return
+        item = bucket.setdefault(key, {"total": 0, "qualified": 0, "passed": 0, "sharpe_sum": 0.0, "sharpe_count": 0})
+        item["total"] += 1
+        if sharpe is not None:
+            item["sharpe_sum"] += sharpe
+            item["sharpe_count"] += 1
+            if sharpe > min_sharpe:
+                item["qualified"] += 1
+        if passed:
+            item["passed"] += 1
+
+    for record in records:
+        metrics = record.get("metrics") or {}
+        sharpe = _preview_float(metrics.get("sharpe"))
+        passed = _record_passed_locally(record)
+        for dataset in record.get("datasets") or [record.get("dataset_id")]:
+            update(dataset_stats, str(dataset or ""), sharpe, passed)
+        update(template_stats, str(record.get("source_template") or "unknown"), sharpe, passed)
+
+    return {
+        "dataset_stats": dataset_stats,
+        "template_stats": template_stats,
+        "record_count": len(records),
+    }
+
+
+def _score_preview_candidate(
+    context: Dict[str, Any],
+    field: Dict[str, Any],
+    strategy_id: str,
+    field_type: str,
+    operator_cache_available: bool,
+) -> Dict[str, Any]:
+    score = 50
+    reasons: List[str] = []
+    risk_flags: List[str] = []
+
+    dataset_id = str(field.get("dataset_id") or "")
+    dataset_stats = (context.get("dataset_stats") or {}).get(dataset_id, {})
+    template_stats = (context.get("template_stats") or {}).get(strategy_id, {})
+
+    score, reasons, risk_flags = _apply_preview_stat_score(score, reasons, risk_flags, dataset_stats, "dataset")
+    score, reasons, risk_flags = _apply_preview_stat_score(score, reasons, risk_flags, template_stats, "template")
+
+    if str(field_type or "").upper() == "VECTOR":
+        score -= 3
+        risk_flags.append("vector_field_requires_vec_avg")
+
+    if not operator_cache_available:
+        score -= 5
+        risk_flags.append("operator_cache_missing")
+
+    if not dataset_stats:
+        risk_flags.append("dataset_no_local_history")
+    if not template_stats:
+        risk_flags.append("template_no_local_history")
+
+    return {
+        "score": max(0, min(100, int(score))),
+        "reasons": reasons,
+        "risk_flags": risk_flags,
+    }
+
+
+def _apply_preview_stat_score(
+    score: int,
+    reasons: List[str],
+    risk_flags: List[str],
+    stats: Dict[str, Any],
+    label: str,
+) -> Tuple[int, List[str], List[str]]:
+    total = int(stats.get("total") or 0)
+    passed = int(stats.get("passed") or 0)
+    qualified = int(stats.get("qualified") or 0)
+    sharpe_count = int(stats.get("sharpe_count") or 0)
+    avg_sharpe = float(stats.get("sharpe_sum") or 0.0) / sharpe_count if sharpe_count else None
+
+    if total >= 3 and passed == 0:
+        score -= 15
+        risk_flags.append(f"{label}_no_submission_passes_after_history")
+    if passed >= 2:
+        score += 15
+        reasons.append(f"{label}_has_multiple_submission_passes")
+    if qualified >= 3:
+        score += 10
+        reasons.append(f"{label}_has_multiple_sharpe_qualified_records")
+    if avg_sharpe is not None and avg_sharpe > 1.0:
+        score += 5
+        reasons.append(f"{label}_average_sharpe_above_1")
+    if total >= 5 and qualified == 0:
+        score -= 10
+        risk_flags.append(f"{label}_history_low_sharpe")
+    return score, reasons, risk_flags
+
+
+def _preview_float(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _successful_submission_alpha_ids(path: Path) -> set:
+    records = _read_jsonl_local(path)
+    alpha_ids = set()
+    for record in records:
+        if record.get("status") == "submitted":
+            alpha_id = str(record.get("alpha_id") or "").strip()
+            if alpha_id:
+                alpha_ids.add(alpha_id)
+    return alpha_ids
+
+
+def _append_jsonl_local(path: Path, records: Iterable[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+
 def _read_jsonl_local(path: Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
@@ -2092,6 +3541,10 @@ def _write_completion_marker(
     report_path: str,
     csv_path: str,
     evidence_path: str,
+    manifest_path: str,
+    queue_path: str,
+    dataset_lineage_path: str,
+    submission_report_path: str,
     audit: Dict[str, Any],
 ) -> Dict[str, Any]:
     path = Path(completion_marker_path)
@@ -2108,6 +3561,10 @@ def _write_completion_marker(
         "report_path": report_path,
         "csv_path": csv_path,
         "evidence_path": evidence_path,
+        "manifest_path": manifest_path,
+        "queue_path": queue_path,
+        "dataset_lineage_path": dataset_lineage_path,
+        "submission_report_path": submission_report_path,
     }
     path.write_text(json.dumps(marker, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     return {"path": str(path), "marker": marker}

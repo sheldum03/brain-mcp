@@ -754,6 +754,244 @@ def export_qualified_alpha_csv(
     return {"success": True, "csv_path": str(path), "qualified_count": len(records)}
 
 
+def export_alpha_completion_manifest(
+    output_path: str = "alpha_research/completion_manifest.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    max_blocker_examples: int = 50,
+) -> Dict[str, Any]:
+    """Export a machine-readable manifest of completion evidence and blockers."""
+    audit = audit_alpha_research_completion(
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=ledger_path,
+        max_examples=max_blocker_examples,
+    )
+    records = _qualified_records(
+        min_sharpe=min_sharpe,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=ledger_path,
+    )
+    qualified_alphas = []
+    for record in records[:target_count]:
+        metrics = record.get("metrics") or {}
+        qualified_alphas.append({
+            "alpha_id": record.get("alpha_id"),
+            "dataset_id": record.get("dataset_id"),
+            "datasets": record.get("datasets") or [],
+            "expression_hash": record.get("expression_hash") or expression_fingerprint(record.get("expression") or ""),
+            "source_template": record.get("source_template"),
+            "settings": record.get("settings") or {},
+            "metrics": {
+                "sharpe": metrics.get("sharpe"),
+                "fitness": metrics.get("fitness"),
+                "turnover": metrics.get("turnover"),
+                "margin": metrics.get("margin"),
+            },
+            "submission_passed": _record_submission_passed(record),
+        })
+
+    achieved = bool(audit.get("achieved"))
+    blockers = []
+    non_counted_rejections = []
+    remaining = int(audit.get("remaining_to_target") or 0)
+    if remaining:
+        blockers.append({
+            "reason": "insufficient_qualified_alpha_count",
+            "count": remaining,
+            "message": f"{remaining} more qualified alpha records are required.",
+        })
+    for reason, count in (audit.get("rejected_counts") or {}).items():
+        if count:
+            item = {
+                "reason": reason,
+                "count": count,
+                "examples": (audit.get("rejected_examples") or {}).get(reason, []),
+            }
+            if achieved:
+                non_counted_rejections.append(item)
+            else:
+                blockers.append(item)
+
+    manifest = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "achieved": achieved,
+        "requirements": {
+            "target_count": target_count,
+            "min_sharpe": min_sharpe,
+            "require_submission_pass": require_submission_pass,
+            "require_unique_expression": require_unique_expression,
+            "require_alpha_id": True,
+            "require_expression": True,
+            "require_dataset_evidence": True,
+        },
+        "ledger_path": audit.get("ledger_path"),
+        "qualified_count": audit.get("qualified_count"),
+        "remaining_to_target": audit.get("remaining_to_target"),
+        "dataset_count": audit.get("dataset_count"),
+        "datasets": audit.get("datasets") or {},
+        "qualified_alphas": qualified_alphas,
+        "blockers": blockers,
+        "non_counted_rejections": non_counted_rejections,
+        "next_commands": [
+            "python scripts/alpha_research_runner.py backfill-checks",
+            "python scripts/alpha_research_runner.py gate-diagnose",
+            "python scripts/alpha_research_runner.py adapt",
+            "python scripts/alpha_research_runner.py finalize",
+        ],
+    }
+
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    return {
+        "success": True,
+        "manifest_path": str(path),
+        "achieved": manifest["achieved"],
+        "qualified_count": manifest["qualified_count"],
+        "remaining_to_target": manifest["remaining_to_target"],
+        "blocker_count": len(blockers),
+        "manifest": manifest,
+    }
+
+
+def export_alpha_submission_queue(
+    output_path: str = "alpha_research/submission_queue.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    max_per_dataset: int = 25,
+    max_per_template: int = 40,
+) -> Dict[str, Any]:
+    """Export the fixed, auditable queue of qualified alphas intended for submission."""
+    audit = audit_alpha_research_completion(
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=ledger_path,
+        max_examples=50,
+    )
+    records = _qualified_records(
+        min_sharpe=min_sharpe,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=ledger_path,
+    )
+    records = sorted(
+        records,
+        key=lambda record: (
+            -float((record.get("metrics") or {}).get("sharpe") or 0.0),
+            str(record.get("alpha_id") or ""),
+        ),
+    )
+    queue = []
+    selected_hashes = set()
+    dataset_counts: Dict[str, int] = {}
+    template_counts: Dict[str, int] = {}
+
+    def can_select(record: Dict[str, Any], enforce_limits: bool) -> bool:
+        if len(queue) >= target_count:
+            return False
+        expr_hash = record.get("expression_hash") or expression_fingerprint(record.get("expression") or "")
+        if expr_hash in selected_hashes:
+            return False
+        if not enforce_limits:
+            return True
+        datasets = _compact(record.get("datasets") or [record.get("dataset_id")])
+        template = str(record.get("source_template") or "unknown")
+        if max_per_template > 0 and template_counts.get(template, 0) >= max_per_template:
+            return False
+        if max_per_dataset > 0:
+            for dataset in datasets:
+                if dataset_counts.get(dataset, 0) >= max_per_dataset:
+                    return False
+        return True
+
+    def append_record(record: Dict[str, Any], limit_relaxed: bool) -> None:
+        metrics = record.get("metrics") or {}
+        datasets = _compact(record.get("datasets") or [record.get("dataset_id")])
+        for dataset in datasets:
+            dataset_counts[dataset] = dataset_counts.get(dataset, 0) + 1
+        template = str(record.get("source_template") or "unknown")
+        template_counts[template] = template_counts.get(template, 0) + 1
+        expr_hash = record.get("expression_hash") or expression_fingerprint(record.get("expression") or "")
+        selected_hashes.add(expr_hash)
+        queue.append({
+            "rank": len(queue) + 1,
+            "alpha_id": record.get("alpha_id"),
+            "dataset_id": record.get("dataset_id"),
+            "datasets": datasets,
+            "expression_hash": expr_hash,
+            "source_template": template,
+            "settings_profile": (record.get("settings") or {}).get("settingsProfile")
+                or (record.get("settings") or {}).get("settings_profile"),
+            "metrics": {
+                "sharpe": metrics.get("sharpe"),
+                "fitness": metrics.get("fitness"),
+                "turnover": metrics.get("turnover"),
+                "margin": metrics.get("margin"),
+            },
+            "submission_passed": _record_submission_passed(record),
+            "limit_relaxed": limit_relaxed,
+        })
+
+    for record in records:
+        if can_select(record, enforce_limits=True):
+            append_record(record, limit_relaxed=False)
+        if len(queue) >= target_count:
+            break
+
+    restricted_queue_count = len(queue)
+    if len(queue) < target_count:
+        for record in records:
+            if can_select(record, enforce_limits=False):
+                append_record(record, limit_relaxed=True)
+            if len(queue) >= target_count:
+                break
+
+    package = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ledger_path": str(_resolve_ledger_path(ledger_path)),
+        "achieved": bool(audit.get("achieved")),
+        "target_count": target_count,
+        "min_sharpe": min_sharpe,
+        "require_submission_pass": require_submission_pass,
+        "require_unique_expression": require_unique_expression,
+        "max_per_dataset": max_per_dataset,
+        "max_per_template": max_per_template,
+        "queue_count": len(queue),
+        "restricted_queue_count": restricted_queue_count,
+        "limit_relaxed_count": len([item for item in queue if item.get("limit_relaxed")]),
+        "remaining_to_target": max(target_count - len(queue), 0),
+        "dataset_counts": dataset_counts,
+        "template_counts": template_counts,
+        "queue": queue,
+        "excluded_summary": audit.get("rejected_counts") or {},
+        "excluded_examples": audit.get("rejected_examples") or {},
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(package, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    return {
+        "success": True,
+        "queue_path": str(path),
+        "achieved": package["achieved"],
+        "queue_count": len(queue),
+        "remaining_to_target": package["remaining_to_target"],
+        "dataset_count": len(dataset_counts),
+        "queue": package,
+    }
+
+
 def export_alpha_evidence_bundle(
     output_path: str = "alpha_research/qualified_alpha_evidence.json",
     min_sharpe: float = 1.0,
@@ -851,6 +1089,193 @@ def audit_dataset_coverage(
     }
 
 
+def export_alpha_dataset_lineage_report(
+    output_path: str = "alpha_research/dataset_lineage.json",
+    markdown_path: Optional[str] = "alpha_research/dataset_lineage.md",
+    ledger_path: Optional[str] = None,
+    catalog_path: str = "alpha_research/field_catalog.jsonl",
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Export dataset evidence and inference status for Sharpe-qualified alpha records."""
+    ledger = _resolve_ledger_path(ledger_path)
+    records = _read_jsonl(ledger)
+    catalog = _read_lineage_field_catalog(catalog_path)
+    lineages = []
+    missing_dataset = []
+    inferred_dataset = []
+    explicit_dataset = []
+
+    for record in records:
+        metrics = record.get("metrics") or {}
+        sharpe = _to_float(metrics.get("sharpe"))
+        if sharpe is None or sharpe <= min_sharpe:
+            continue
+        if require_submission_pass and not _record_submission_passed(record):
+            continue
+
+        expression = record.get("expression") or ""
+        explicit = _compact(record.get("datasets") or [record.get("dataset_id")])
+        inferred = _infer_lineage_datasets(expression, catalog)
+        datasets = sorted(set(explicit + inferred))
+        source = "explicit" if explicit else "missing"
+        if explicit and inferred:
+            source = "explicit_and_inferred"
+        elif inferred:
+            source = "inferred_from_field_catalog"
+
+        item = {
+            "alpha_id": record.get("alpha_id"),
+            "dataset_id": record.get("dataset_id"),
+            "datasets": datasets,
+            "explicit_datasets": explicit,
+            "inferred_datasets": inferred,
+            "dataset_source": source,
+            "expression_hash": record.get("expression_hash") or expression_fingerprint(expression),
+            "source_template": record.get("source_template"),
+            "sharpe": sharpe,
+            "submission_passed": _record_submission_passed(record),
+        }
+        lineages.append(item)
+        if explicit:
+            explicit_dataset.append(item)
+        elif inferred:
+            inferred_dataset.append(item)
+        else:
+            missing_dataset.append(item)
+
+    lineages = sorted(lineages, key=lambda item: (-float(item.get("sharpe") or 0.0), str(item.get("alpha_id") or "")))
+    counted = lineages[:target_count]
+    dataset_counts: Dict[str, int] = {}
+    for item in counted:
+        for dataset in item.get("datasets") or []:
+            dataset_counts[dataset] = dataset_counts.get(dataset, 0) + 1
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ledger_path": str(ledger),
+        "catalog_path": catalog_path,
+        "target_count": target_count,
+        "min_sharpe": min_sharpe,
+        "require_submission_pass": require_submission_pass,
+        "catalog_field_count": len(catalog),
+        "eligible_count": len(lineages),
+        "counted_count": len(counted),
+        "missing_dataset_count": len([item for item in counted if not item.get("datasets")]),
+        "inferred_dataset_count": len([item for item in counted if item.get("dataset_source") == "inferred_from_field_catalog"]),
+        "explicit_dataset_count": len([item for item in counted if item.get("explicit_datasets")]),
+        "dataset_counts": dict(sorted(dataset_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "counted_lineages": counted,
+        "missing_dataset_examples": missing_dataset[:50],
+        "inferred_dataset_examples": inferred_dataset[:50],
+        "all_lineages": lineages,
+        "recommendations": _dataset_lineage_recommendations(counted, catalog_path),
+    }
+
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    written_markdown_path = ""
+    if markdown_path:
+        md = Path(markdown_path)
+        md.parent.mkdir(parents=True, exist_ok=True)
+        md.write_text(_dataset_lineage_markdown(report), encoding="utf-8")
+        written_markdown_path = str(md)
+
+    return {
+        "success": True,
+        "report_path": str(path),
+        "markdown_path": written_markdown_path,
+        "eligible_count": len(lineages),
+        "counted_count": len(counted),
+        "missing_dataset_count": report["missing_dataset_count"],
+        "dataset_count": len(dataset_counts),
+        "report": report,
+    }
+
+
+def _read_lineage_field_catalog(catalog_path: str) -> Dict[str, str]:
+    records = _read_jsonl(Path(catalog_path))
+    catalog: Dict[str, str] = {}
+    for record in records:
+        field_id = str(record.get("field_id") or "").strip()
+        dataset_id = str(record.get("dataset_id") or "").strip()
+        if field_id and dataset_id:
+            catalog[field_id] = dataset_id
+    return catalog
+
+
+def _infer_lineage_datasets(expression: str, catalog: Dict[str, str]) -> List[str]:
+    if not expression or not catalog:
+        return []
+    found = []
+    for field_id, dataset_id in catalog.items():
+        if field_id and field_id in expression:
+            found.append(dataset_id)
+    return sorted(set(found))
+
+
+def _dataset_lineage_recommendations(counted: List[Dict[str, Any]], catalog_path: str) -> List[Dict[str, Any]]:
+    missing = [item for item in counted if not item.get("datasets")]
+    inferred = [item for item in counted if item.get("dataset_source") == "inferred_from_field_catalog"]
+    recommendations = []
+    if missing:
+        recommendations.append({
+            "action": "backfill_datasets",
+            "reason": "Some counted alphas still lack dataset evidence.",
+            "command": (
+                "python scripts/alpha_research_runner.py backfill-datasets "
+                f"--catalog-path {catalog_path}"
+            ),
+        })
+    if inferred:
+        recommendations.append({
+            "action": "review_inferred_datasets",
+            "reason": "Some dataset evidence is inferred from field catalog and should be reviewed before final submission.",
+        })
+    return recommendations
+
+
+def _dataset_lineage_markdown(report: Dict[str, Any]) -> str:
+    lines = [
+        "# Alpha Dataset Lineage Report",
+        "",
+        f"- Generated at: {report.get('generated_at')}",
+        f"- Ledger: {report.get('ledger_path')}",
+        f"- Field catalog: {report.get('catalog_path')}",
+        f"- Counted records: {report.get('counted_count')} / {report.get('target_count')}",
+        f"- Missing dataset count: {report.get('missing_dataset_count')}",
+        f"- Inferred dataset count: {report.get('inferred_dataset_count')}",
+        "",
+        "## Dataset counts",
+        "",
+        "| Dataset | Count |",
+        "|---|---:|",
+    ]
+    for dataset, count in (report.get("dataset_counts") or {}).items():
+        lines.append(f"| {dataset} | {count} |")
+
+    lines.extend([
+        "",
+        "## Counted alpha lineage",
+        "",
+        "| Alpha ID | Dataset source | Datasets | Sharpe | Template |",
+        "|---|---|---|---:|---|",
+    ])
+    for item in report.get("counted_lineages") or []:
+        lines.append(
+            "| {alpha_id} | {source} | {datasets} | {sharpe} | {template} |".format(
+                alpha_id=item.get("alpha_id") or "",
+                source=item.get("dataset_source") or "",
+                datasets=", ".join(item.get("datasets") or []),
+                sharpe=item.get("sharpe") or "",
+                template=item.get("source_template") or "",
+            )
+        )
+    return "\n".join(lines)
+
+
 def diagnose_alpha_research_ledger(
     min_sharpe: float = 1.0,
     ledger_path: Optional[str] = None,
@@ -943,6 +1368,230 @@ def diagnose_alpha_research_ledger(
         "template_stats": _finalize_performance_stats(template_stats),
         "profile_stats": _finalize_performance_stats(profile_stats),
         "field_type_stats": _finalize_performance_stats(field_type_stats),
+        "recommendations": recommendations,
+    }
+
+
+def analyze_submission_gate_failures(
+    min_sharpe: float = 1.0,
+    ledger_path: Optional[str] = None,
+    min_records: int = 3,
+    max_examples: int = 20,
+) -> Dict[str, Any]:
+    """Analyze submission-gate failures by dataset, template, profile, and field type."""
+    path = _resolve_ledger_path(ledger_path)
+    records = _read_jsonl(path)
+    categories = {
+        "total_records": len(records),
+        "sharpe_qualified_records": 0,
+        "submission_passed": 0,
+        "submission_failed": 0,
+        "missing_submission_gate": 0,
+        "high_turnover": 0,
+        "low_turnover": 0,
+    }
+    reason_counts: Dict[str, int] = {}
+    dataset_stats: Dict[str, Dict[str, Any]] = {}
+    template_stats: Dict[str, Dict[str, Any]] = {}
+    profile_stats: Dict[str, Dict[str, Any]] = {}
+    field_type_stats: Dict[str, Dict[str, Any]] = {}
+    failed_examples: List[Dict[str, Any]] = []
+
+    def update_bucket(
+        buckets: Dict[str, Dict[str, Any]],
+        key: str,
+        passed: bool,
+        failures: List[str],
+        example: Dict[str, Any],
+    ) -> None:
+        key = str(key or "unknown")
+        item = buckets.setdefault(key, {
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "failure_reasons": {},
+            "examples": [],
+        })
+        item["total"] += 1
+        if passed:
+            item["passed"] += 1
+        else:
+            item["failed"] += 1
+            for failure in failures:
+                item["failure_reasons"][failure] = item["failure_reasons"].get(failure, 0) + 1
+            if len(item["examples"]) < 5:
+                item["examples"].append(example)
+
+    def finalize_buckets(buckets: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        finalized: Dict[str, Dict[str, Any]] = {}
+        for key, value in buckets.items():
+            total = int(value.get("total") or 0)
+            passed = int(value.get("passed") or 0)
+            failed = int(value.get("failed") or 0)
+            finalized[key] = {
+                "total": total,
+                "passed": passed,
+                "failed": failed,
+                "pass_rate": round(passed / total, 4) if total else 0.0,
+                "fail_rate": round(failed / total, 4) if total else 0.0,
+                "failure_reasons": dict(sorted(
+                    (value.get("failure_reasons") or {}).items(),
+                    key=lambda item: (-item[1], item[0]),
+                )),
+                "examples": value.get("examples") or [],
+            }
+        return dict(sorted(
+            finalized.items(),
+            key=lambda item: (-item[1]["failed"], -item[1]["fail_rate"], item[0]),
+        ))
+
+    for record in records:
+        metrics = record.get("metrics") or {}
+        sharpe = _to_float(metrics.get("sharpe"))
+        if sharpe is None or sharpe <= min_sharpe:
+            continue
+
+        categories["sharpe_qualified_records"] += 1
+        passed = _record_submission_passed(record)
+        gate = record.get("submission_gate") or {}
+        failures = _submission_failure_reasons(record)
+        if not failures and not passed:
+            failures = ["missing_submission_gate"] if not gate else ["submission_not_passed"]
+
+        turnover = _normalize_turnover(_to_float(metrics.get("turnover")))
+        if turnover is not None and turnover > 0.70:
+            categories["high_turnover"] += 1
+            if "high_turnover" not in failures and not passed:
+                failures.append("high_turnover")
+        if turnover is not None and turnover < 0.01:
+            categories["low_turnover"] += 1
+            if "low_turnover" not in failures and not passed:
+                failures.append("low_turnover")
+
+        if passed:
+            categories["submission_passed"] += 1
+        else:
+            categories["submission_failed"] += 1
+            if not gate:
+                categories["missing_submission_gate"] += 1
+            for failure in failures:
+                reason_counts[failure] = reason_counts.get(failure, 0) + 1
+
+        settings = record.get("settings") or {}
+        example = {
+            "alpha_id": record.get("alpha_id"),
+            "dataset_id": record.get("dataset_id"),
+            "datasets": record.get("datasets") or [],
+            "source_template": record.get("source_template"),
+            "settings_profile": settings.get("settingsProfile") or settings.get("settings_profile"),
+            "field_type": settings.get("field_type"),
+            "sharpe": sharpe,
+            "fitness": metrics.get("fitness"),
+            "turnover": turnover,
+            "failures": failures,
+        }
+        if not passed and len(failed_examples) < max_examples:
+            failed_examples.append(example)
+
+        for dataset in _compact(record.get("datasets") or [record.get("dataset_id")]):
+            update_bucket(dataset_stats, dataset, passed, failures, example)
+        update_bucket(template_stats, record.get("source_template") or "unknown", passed, failures, example)
+        update_bucket(
+            profile_stats,
+            settings.get("settingsProfile") or settings.get("settings_profile") or "unknown",
+            passed,
+            failures,
+            example,
+        )
+        update_bucket(field_type_stats, settings.get("field_type") or "unknown", passed, failures, example)
+
+    finalized_datasets = finalize_buckets(dataset_stats)
+    finalized_templates = finalize_buckets(template_stats)
+    finalized_profiles = finalize_buckets(profile_stats)
+    finalized_field_types = finalize_buckets(field_type_stats)
+
+    avoid_datasets = [
+        {"dataset_id": key, **value}
+        for key, value in finalized_datasets.items()
+        if value["total"] >= min_records and value["failed"] > value["passed"]
+    ][:20]
+    prefer_datasets = [
+        {"dataset_id": key, **value}
+        for key, value in sorted(
+            finalized_datasets.items(),
+            key=lambda item: (-item[1]["pass_rate"], -item[1]["passed"], item[0]),
+        )
+        if value["total"] >= min_records and value["passed"] > 0
+    ][:20]
+    avoid_templates = [
+        {"strategy_id": key, **value}
+        for key, value in finalized_templates.items()
+        if value["total"] >= min_records and value["failed"] > value["passed"]
+    ][:20]
+    prefer_templates = [
+        {"strategy_id": key, **value}
+        for key, value in sorted(
+            finalized_templates.items(),
+            key=lambda item: (-item[1]["pass_rate"], -item[1]["passed"], item[0]),
+        )
+        if value["total"] >= min_records and value["passed"] > 0
+    ][:20]
+
+    recommendations: List[Dict[str, Any]] = []
+    if categories["sharpe_qualified_records"] == 0:
+        recommendations.append({
+            "action": "continue_search",
+            "reason": "No Sharpe-qualified ledger records exist yet.",
+        })
+    if categories["missing_submission_gate"] > 0:
+        recommendations.append({
+            "action": "backfill_submission_checks",
+            "reason": "Some Sharpe-qualified records are missing submission-gate evidence.",
+            "command": "python scripts/alpha_research_runner.py backfill-checks",
+        })
+    if reason_counts.get("prod_correlation") or reason_counts.get("self_correlation"):
+        recommendations.append({
+            "action": "increase_diversity",
+            "reason": "Correlation failures are blocking otherwise Sharpe-qualified alphas.",
+            "suggested_profile": "diversified",
+            "avoid_datasets": [item["dataset_id"] for item in avoid_datasets[:10]],
+            "avoid_templates": [item["strategy_id"] for item in avoid_templates[:10]],
+        })
+    if categories["high_turnover"] > categories["low_turnover"] and categories["high_turnover"] > 0:
+        recommendations.append({
+            "action": "reduce_turnover",
+            "reason": "High turnover appears in Sharpe-qualified submission failures.",
+            "suggested_profile": "low_turnover",
+        })
+    if categories["low_turnover"] > categories["high_turnover"] and categories["low_turnover"] > 0:
+        recommendations.append({
+            "action": "increase_activity",
+            "reason": "Low turnover appears in Sharpe-qualified submission failures.",
+            "suggested_profile": "balanced",
+        })
+    if prefer_datasets or prefer_templates:
+        recommendations.append({
+            "action": "exploit_submission_pass_rates",
+            "reason": "Prioritize search dimensions with observed submission passes.",
+            "prefer_datasets": [item["dataset_id"] for item in prefer_datasets[:10]],
+            "prefer_templates": [item["strategy_id"] for item in prefer_templates[:10]],
+        })
+
+    return {
+        "ledger_path": str(path),
+        "min_sharpe": min_sharpe,
+        "min_records": min_records,
+        "categories": categories,
+        "submission_failure_reasons": dict(sorted(reason_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "dataset_submission_stats": finalized_datasets,
+        "template_submission_stats": finalized_templates,
+        "profile_submission_stats": finalized_profiles,
+        "field_type_submission_stats": finalized_field_types,
+        "prefer_datasets": prefer_datasets,
+        "avoid_datasets": avoid_datasets,
+        "prefer_templates": prefer_templates,
+        "avoid_templates": avoid_templates,
+        "failed_examples": failed_examples,
         "recommendations": recommendations,
     }
 

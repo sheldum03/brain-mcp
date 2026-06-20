@@ -16,14 +16,22 @@ if str(ROOT) not in sys.path:
 from brain_mcp.client import brain_client
 from brain_mcp.research_runner import (
     adapt_alpha_research_run,
+    audit_alpha_evidence_package,
     backfill_datasets_from_field_catalog,
     backfill_submission_checks_from_ledger,
     check_alpha_research_completion_status,
+    check_alpha_submission_queue_status,
+    control_alpha_research_run,
+    export_alpha_candidate_report,
+    export_alpha_submission_report,
+    export_alpha_research_progress_report,
     finalize_alpha_research_results,
     get_alpha_research_run_status,
     import_existing_multisimulations,
     import_existing_user_alphas,
     prepare_qualified_alphas_from_ledger,
+    prime_alpha_research_run,
+    preview_alpha_research_batches,
     preflight_alpha_research_run,
     run_alpha_research_campaign,
     run_alpha_research_autopilot,
@@ -32,13 +40,17 @@ from brain_mcp.research_runner import (
     submit_qualified_alphas_from_ledger,
 )
 from brain_mcp.research import (
+    analyze_submission_gate_failures,
     audit_alpha_research_completion,
     audit_dataset_coverage,
     compact_alpha_research_ledger,
     diagnose_alpha_research_ledger,
+    export_alpha_completion_manifest,
+    export_alpha_dataset_lineage_report,
     export_alpha_evidence_bundle,
     export_alpha_strategy_plan,
     export_alpha_research_report,
+    export_alpha_submission_queue,
     export_qualified_alpha_csv,
 )
 
@@ -77,11 +89,42 @@ def main() -> int:
     step.add_argument("--max-new-batches", type=int, default=1)
     step.add_argument("--max-pending-batches", type=int, default=5)
     step.add_argument("--pending-timeout-minutes", type=float, default=45.0)
+    step.add_argument("--min-priority-score", type=int)
+    step.add_argument("--max-low-priority-skips", type=int, default=20)
     step.add_argument("--no-poll", action="store_true")
     step.add_argument("--state-path")
 
     status = subparsers.add_parser("status", help="Print compact run status.")
     status.add_argument("--state-path")
+
+    preview = subparsers.add_parser("preview", help="Preview upcoming batches from local run state without API calls.")
+    preview.add_argument("--max-batches", type=int, default=10)
+    preview.add_argument("--state-path")
+    preview.add_argument("--output-path")
+    preview.add_argument("--no-expressions", action="store_true")
+
+    prime = subparsers.add_parser("prime", help="Populate run state with operators/datasets/fields without submissions.")
+    prime.add_argument("--state-path")
+    prime.add_argument("--max-field-candidate-count", type=int, default=200)
+    prime.add_argument("--max-discovery-rounds", type=int, default=20)
+    prime.add_argument("--refresh-operator-cache", action="store_true")
+
+    candidate_report = subparsers.add_parser("candidate-report", help="Export local candidate-pool coverage and risk report.")
+    candidate_report.add_argument("--output-path", default="alpha_research/candidate_report.json")
+    candidate_report.add_argument("--state-path")
+    candidate_report.add_argument("--preview-batches", type=int, default=100)
+    candidate_report.add_argument("--min-priority-score", type=int, default=50)
+
+    progress = subparsers.add_parser("progress", help="Export local progress report with recommended next commands.")
+    progress.add_argument("--output-path", default="alpha_research/progress_report.json")
+    progress.add_argument("--state-path")
+    progress.add_argument("--ledger-path")
+    progress.add_argument("--max-preview-batches", type=int, default=5)
+
+    control = subparsers.add_parser("control", help="Pause, resume, stop, or reactivate a research run.")
+    control.add_argument("action", choices=["pause", "resume", "stop", "reactivate"])
+    control.add_argument("--state-path")
+    control.add_argument("--reason", default="")
 
     preflight = subparsers.add_parser("preflight", help="Check settings, operators, datasets, and fields before running.")
     preflight.add_argument("--region", default="USA")
@@ -114,6 +157,12 @@ def main() -> int:
     audit.add_argument("--allow-duplicate-expression", action="store_true")
     audit.add_argument("--max-examples", type=int, default=20)
 
+    gate_diagnose = subparsers.add_parser("gate-diagnose", help="Analyze submission-gate failure risk in the ledger.")
+    gate_diagnose.add_argument("--ledger-path")
+    gate_diagnose.add_argument("--min-sharpe", type=float, default=1.0)
+    gate_diagnose.add_argument("--min-records", type=int, default=3)
+    gate_diagnose.add_argument("--max-examples", type=int, default=20)
+
     report = subparsers.add_parser("report", help="Export a Markdown completion report.")
     report.add_argument("--output-path", default="alpha_research/qualified_alpha_report.md")
     report.add_argument("--ledger-path")
@@ -130,6 +179,25 @@ def main() -> int:
     evidence.add_argument("--allow-unpassed-submission", action="store_true")
     evidence.add_argument("--allow-duplicate-expression", action="store_true")
 
+    manifest = subparsers.add_parser("manifest", help="Export completion evidence and blocker manifest JSON.")
+    manifest.add_argument("--output-path", default="alpha_research/completion_manifest.json")
+    manifest.add_argument("--ledger-path")
+    manifest.add_argument("--target-count", type=int, default=100)
+    manifest.add_argument("--min-sharpe", type=float, default=1.0)
+    manifest.add_argument("--allow-unpassed-submission", action="store_true")
+    manifest.add_argument("--allow-duplicate-expression", action="store_true")
+    manifest.add_argument("--max-blocker-examples", type=int, default=50)
+
+    queue = subparsers.add_parser("queue", help="Export fixed submission queue JSON from qualified ledger records.")
+    queue.add_argument("--output-path", default="alpha_research/submission_queue.json")
+    queue.add_argument("--ledger-path")
+    queue.add_argument("--target-count", type=int, default=100)
+    queue.add_argument("--min-sharpe", type=float, default=1.0)
+    queue.add_argument("--allow-unpassed-submission", action="store_true")
+    queue.add_argument("--allow-duplicate-expression", action="store_true")
+    queue.add_argument("--max-per-dataset", type=int, default=25)
+    queue.add_argument("--max-per-template", type=int, default=40)
+
     csv_export = subparsers.add_parser("csv", help="Export qualified alphas to CSV.")
     csv_export.add_argument("--output-path", default="alpha_research/qualified_alphas.csv")
     csv_export.add_argument("--ledger-path")
@@ -143,6 +211,15 @@ def main() -> int:
     coverage.add_argument("--allow-unpassed-submission", action="store_true")
     coverage.add_argument("--allow-duplicate-expression", action="store_true")
     coverage.add_argument("--min-alpha-per-dataset", type=int, default=1)
+
+    dataset_lineage = subparsers.add_parser("dataset-lineage", help="Export dataset evidence lineage report.")
+    dataset_lineage.add_argument("--output-path", default="alpha_research/dataset_lineage.json")
+    dataset_lineage.add_argument("--markdown-path", default="alpha_research/dataset_lineage.md")
+    dataset_lineage.add_argument("--ledger-path")
+    dataset_lineage.add_argument("--catalog-path", default="alpha_research/field_catalog.jsonl")
+    dataset_lineage.add_argument("--target-count", type=int, default=100)
+    dataset_lineage.add_argument("--min-sharpe", type=float, default=1.0)
+    dataset_lineage.add_argument("--allow-unpassed-submission", action="store_true")
 
     compact = subparsers.add_parser("compact", help="Write a de-duplicated ledger copy.")
     compact.add_argument("--ledger-path")
@@ -194,6 +271,13 @@ def main() -> int:
     finalize.add_argument("--report-path", default="alpha_research/qualified_alpha_report.md")
     finalize.add_argument("--csv-path", default="alpha_research/qualified_alphas.csv")
     finalize.add_argument("--evidence-path", default="alpha_research/qualified_alpha_evidence.json")
+    finalize.add_argument("--manifest-path", default="alpha_research/completion_manifest.json")
+    finalize.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    finalize.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
+    finalize.add_argument("--dataset-lineage-markdown-path", default="alpha_research/dataset_lineage.md")
+    finalize.add_argument("--submission-report-path", default="alpha_research/submission_report.json")
+    finalize.add_argument("--submission-report-markdown-path", default="alpha_research/submission_report.md")
+    finalize.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
     finalize.add_argument("--completion-marker-path", default="alpha_research/COMPLETED.json")
     finalize.add_argument("--min-sharpe", type=float, default=1.0)
     finalize.add_argument("--target-count", type=int, default=100)
@@ -205,13 +289,34 @@ def main() -> int:
     completion_status = subparsers.add_parser("completion-status", help="Check whether marker and final ledger prove completion.")
     completion_status.add_argument("--completion-marker-path", default="alpha_research/COMPLETED.json")
     completion_status.add_argument("--final-ledger-path", default="alpha_research/ledger.final.jsonl")
+    completion_status.add_argument("--manifest-path", default="alpha_research/completion_manifest.json")
+    completion_status.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    completion_status.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
+    completion_status.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
+    completion_status.add_argument("--require-submitted", action="store_true")
     completion_status.add_argument("--min-sharpe", type=float, default=1.0)
     completion_status.add_argument("--target-count", type=int, default=100)
     completion_status.add_argument("--allow-unpassed-submission", action="store_true")
     completion_status.add_argument("--allow-duplicate-expression", action="store_true")
 
+    evidence_audit = subparsers.add_parser("evidence-audit", help="Audit final evidence package files and counts.")
+    evidence_audit.add_argument("--final-ledger-path", default="alpha_research/ledger.final.jsonl")
+    evidence_audit.add_argument("--report-path", default="alpha_research/qualified_alpha_report.md")
+    evidence_audit.add_argument("--csv-path", default="alpha_research/qualified_alphas.csv")
+    evidence_audit.add_argument("--evidence-path", default="alpha_research/qualified_alpha_evidence.json")
+    evidence_audit.add_argument("--manifest-path", default="alpha_research/completion_manifest.json")
+    evidence_audit.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    evidence_audit.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
+    evidence_audit.add_argument("--dataset-lineage-markdown-path", default="alpha_research/dataset_lineage.md")
+    evidence_audit.add_argument("--submission-report-path", default="alpha_research/submission_report.json")
+    evidence_audit.add_argument("--submission-report-markdown-path", default="alpha_research/submission_report.md")
+    evidence_audit.add_argument("--target-count", type=int, default=100)
+    evidence_audit.add_argument("--min-sharpe", type=float, default=1.0)
+    evidence_audit.add_argument("--allow-unpassed-submission", action="store_true")
+
     prepare = subparsers.add_parser("prepare-qualified", help="Dry-run or apply names/tags to qualified alphas.")
     prepare.add_argument("--ledger-path", default="alpha_research/ledger.final.jsonl")
+    prepare.add_argument("--queue-path", default="alpha_research/submission_queue.json")
     prepare.add_argument("--min-sharpe", type=float, default=1.0)
     prepare.add_argument("--max-records", type=int, default=100)
     prepare.add_argument("--allow-unpassed-submission", action="store_true")
@@ -220,12 +325,27 @@ def main() -> int:
     prepare.add_argument("--color")
     prepare.add_argument("--apply", action="store_true")
 
-    submit = subparsers.add_parser("submit-qualified", help="Dry-run or submit qualified alphas from final ledger.")
+    submit = subparsers.add_parser("submit-qualified", help="Dry-run or submit qualified alphas from queue/final ledger.")
     submit.add_argument("--ledger-path", default="alpha_research/ledger.final.jsonl")
+    submit.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    submit.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
     submit.add_argument("--min-sharpe", type=float, default=1.0)
     submit.add_argument("--max-records", type=int, default=100)
     submit.add_argument("--allow-unpassed-submission", action="store_true")
     submit.add_argument("--apply", action="store_true")
+    submit.add_argument("--force-resubmit", action="store_true")
+
+    submit_status = subparsers.add_parser("submission-status", help="Compare submission queue with submission log.")
+    submit_status.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    submit_status.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
+    submit_status.add_argument("--target-count", type=int, default=100)
+
+    submit_report = subparsers.add_parser("submission-report", help="Export submission queue/log status report JSON.")
+    submit_report.add_argument("--output-path", default="alpha_research/submission_report.json")
+    submit_report.add_argument("--markdown-path", default="alpha_research/submission_report.md")
+    submit_report.add_argument("--queue-path", default="alpha_research/submission_queue.json")
+    submit_report.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
+    submit_report.add_argument("--target-count", type=int, default=100)
 
     campaign = subparsers.add_parser("campaign", help="Run preflight, start, autopilot, and finalize.")
     campaign.add_argument("--region", default="USA")
@@ -243,6 +363,8 @@ def main() -> int:
     campaign.add_argument("--max-new-batches", type=int, default=1)
     campaign.add_argument("--max-pending-batches", type=int, default=5)
     campaign.add_argument("--pending-timeout-minutes", type=float, default=45.0)
+    campaign.add_argument("--min-priority-score", type=int)
+    campaign.add_argument("--max-low-priority-skips", type=int, default=20)
     campaign.add_argument("--adapt-every", type=int, default=5)
     campaign.add_argument("--sleep-seconds", type=float, default=30.0)
     campaign.add_argument("--import-existing-pages", type=int, default=5)
@@ -261,6 +383,8 @@ def main() -> int:
     autopilot.add_argument("--max-new-batches", type=int, default=1)
     autopilot.add_argument("--max-pending-batches", type=int, default=5)
     autopilot.add_argument("--pending-timeout-minutes", type=float, default=45.0)
+    autopilot.add_argument("--min-priority-score", type=int)
+    autopilot.add_argument("--max-low-priority-skips", type=int, default=20)
     autopilot.add_argument("--sleep-seconds", type=float, default=0.0)
     autopilot.add_argument("--adapt-every", type=int, default=5)
     autopilot.add_argument("--skip-import-existing", action="store_true")
@@ -304,10 +428,46 @@ def main() -> int:
             poll_existing=not args.no_poll,
             max_pending_batches=args.max_pending_batches,
             pending_timeout_minutes=args.pending_timeout_minutes,
+            min_priority_score=args.min_priority_score,
+            max_low_priority_skips=args.max_low_priority_skips,
             state_path=args.state_path,
         )
     elif args.command == "status":
         result = get_alpha_research_run_status(state_path=args.state_path)
+    elif args.command == "preview":
+        result = preview_alpha_research_batches(
+            max_batches=args.max_batches,
+            state_path=args.state_path,
+            output_path=args.output_path,
+            include_expressions=not args.no_expressions,
+        )
+    elif args.command == "prime":
+        result = prime_alpha_research_run(
+            state_path=args.state_path,
+            max_field_candidate_count=args.max_field_candidate_count,
+            max_discovery_rounds=args.max_discovery_rounds,
+            refresh_operator_cache=args.refresh_operator_cache,
+        )
+    elif args.command == "candidate-report":
+        result = export_alpha_candidate_report(
+            output_path=args.output_path,
+            state_path=args.state_path,
+            preview_batches=args.preview_batches,
+            min_priority_score=args.min_priority_score,
+        )
+    elif args.command == "progress":
+        result = export_alpha_research_progress_report(
+            output_path=args.output_path,
+            state_path=args.state_path,
+            ledger_path=args.ledger_path,
+            max_preview_batches=args.max_preview_batches,
+        )
+    elif args.command == "control":
+        result = control_alpha_research_run(
+            action=args.action,
+            state_path=args.state_path,
+            reason=args.reason,
+        )
     elif args.command == "preflight":
         result = preflight_alpha_research_run(
             region=args.region,
@@ -342,6 +502,13 @@ def main() -> int:
             ledger_path=args.ledger_path,
             max_examples=args.max_examples,
         )
+    elif args.command == "gate-diagnose":
+        result = analyze_submission_gate_failures(
+            min_sharpe=args.min_sharpe,
+            ledger_path=args.ledger_path,
+            min_records=args.min_records,
+            max_examples=args.max_examples,
+        )
     else:
         if args.command == "report":
             result = export_alpha_research_report(
@@ -361,6 +528,27 @@ def main() -> int:
                 require_unique_expression=not args.allow_duplicate_expression,
                 ledger_path=args.ledger_path,
             )
+        elif args.command == "manifest":
+            result = export_alpha_completion_manifest(
+                output_path=args.output_path,
+                min_sharpe=args.min_sharpe,
+                target_count=args.target_count,
+                require_submission_pass=not args.allow_unpassed_submission,
+                require_unique_expression=not args.allow_duplicate_expression,
+                ledger_path=args.ledger_path,
+                max_blocker_examples=args.max_blocker_examples,
+            )
+        elif args.command == "queue":
+            result = export_alpha_submission_queue(
+                output_path=args.output_path,
+                min_sharpe=args.min_sharpe,
+                target_count=args.target_count,
+                require_submission_pass=not args.allow_unpassed_submission,
+                require_unique_expression=not args.allow_duplicate_expression,
+                ledger_path=args.ledger_path,
+                max_per_dataset=args.max_per_dataset,
+                max_per_template=args.max_per_template,
+            )
         elif args.command == "csv":
             result = export_qualified_alpha_csv(
                 output_path=args.output_path,
@@ -376,6 +564,16 @@ def main() -> int:
                 require_unique_expression=not args.allow_duplicate_expression,
                 ledger_path=args.ledger_path,
                 min_alpha_per_dataset=args.min_alpha_per_dataset,
+            )
+        elif args.command == "dataset-lineage":
+            result = export_alpha_dataset_lineage_report(
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                ledger_path=args.ledger_path,
+                catalog_path=args.catalog_path,
+                min_sharpe=args.min_sharpe,
+                require_submission_pass=not args.allow_unpassed_submission,
+                target_count=args.target_count,
             )
         elif args.command == "compact":
             result = compact_alpha_research_ledger(
@@ -399,6 +597,8 @@ def main() -> int:
                 max_new_batches=args.max_new_batches,
                 max_pending_batches=args.max_pending_batches,
                 pending_timeout_minutes=args.pending_timeout_minutes,
+                min_priority_score=args.min_priority_score,
+                max_low_priority_skips=args.max_low_priority_skips,
                 sleep_seconds=args.sleep_seconds,
                 adapt_every=args.adapt_every,
                 import_existing_first=not args.skip_import_existing,
@@ -427,6 +627,13 @@ def main() -> int:
                 report_path=args.report_path,
                 csv_path=args.csv_path,
                 evidence_path=args.evidence_path,
+                manifest_path=args.manifest_path,
+                queue_path=args.queue_path,
+                dataset_lineage_path=args.dataset_lineage_path,
+                dataset_lineage_markdown_path=args.dataset_lineage_markdown_path,
+                submission_report_path=args.submission_report_path,
+                submission_report_markdown_path=args.submission_report_markdown_path,
+                submission_log_path=args.submission_log_path,
                 completion_marker_path=args.completion_marker_path,
                 min_sharpe=args.min_sharpe,
                 target_count=args.target_count,
@@ -439,10 +646,31 @@ def main() -> int:
             result = check_alpha_research_completion_status(
                 completion_marker_path=args.completion_marker_path,
                 final_ledger_path=args.final_ledger_path,
+                manifest_path=args.manifest_path,
+                queue_path=args.queue_path,
+                dataset_lineage_path=args.dataset_lineage_path,
+                submission_log_path=args.submission_log_path,
+                require_submitted=args.require_submitted,
                 min_sharpe=args.min_sharpe,
                 target_count=args.target_count,
                 require_submission_pass=not args.allow_unpassed_submission,
                 require_unique_expression=not args.allow_duplicate_expression,
+            )
+        elif args.command == "evidence-audit":
+            result = audit_alpha_evidence_package(
+                final_ledger_path=args.final_ledger_path,
+                report_path=args.report_path,
+                csv_path=args.csv_path,
+                evidence_path=args.evidence_path,
+                manifest_path=args.manifest_path,
+                queue_path=args.queue_path,
+                dataset_lineage_path=args.dataset_lineage_path,
+                dataset_lineage_markdown_path=args.dataset_lineage_markdown_path,
+                submission_report_path=args.submission_report_path,
+                submission_report_markdown_path=args.submission_report_markdown_path,
+                target_count=args.target_count,
+                min_sharpe=args.min_sharpe,
+                require_submission_pass=not args.allow_unpassed_submission,
             )
         elif args.command == "campaign":
             result = run_alpha_research_campaign(
@@ -461,6 +689,8 @@ def main() -> int:
                 max_new_batches=args.max_new_batches,
                 max_pending_batches=args.max_pending_batches,
                 pending_timeout_minutes=args.pending_timeout_minutes,
+                min_priority_score=args.min_priority_score,
+                max_low_priority_skips=args.max_low_priority_skips,
                 adapt_every=args.adapt_every,
                 sleep_seconds=args.sleep_seconds,
                 import_existing_pages=args.import_existing_pages,
@@ -477,6 +707,7 @@ def main() -> int:
         elif args.command == "prepare-qualified":
             result = prepare_qualified_alphas_from_ledger(
                 ledger_path=args.ledger_path,
+                queue_path=args.queue_path,
                 min_sharpe=args.min_sharpe,
                 max_records=args.max_records,
                 require_submission_pass=not args.allow_unpassed_submission,
@@ -488,10 +719,27 @@ def main() -> int:
         elif args.command == "submit-qualified":
             result = submit_qualified_alphas_from_ledger(
                 ledger_path=args.ledger_path,
+                queue_path=args.queue_path,
+                submission_log_path=args.submission_log_path,
                 min_sharpe=args.min_sharpe,
                 max_records=args.max_records,
                 require_submission_pass=not args.allow_unpassed_submission,
                 apply_submit=args.apply,
+                force_resubmit=args.force_resubmit,
+            )
+        elif args.command == "submission-status":
+            result = check_alpha_submission_queue_status(
+                queue_path=args.queue_path,
+                submission_log_path=args.submission_log_path,
+                target_count=args.target_count,
+            )
+        elif args.command == "submission-report":
+            result = export_alpha_submission_report(
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                queue_path=args.queue_path,
+                submission_log_path=args.submission_log_path,
+                target_count=args.target_count,
             )
         elif args.command == "import-multisim":
             result = import_existing_multisimulations(

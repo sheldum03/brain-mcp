@@ -2,13 +2,17 @@ from typing import Any, Dict, List, Optional
 
 from app import mcp
 from brain_mcp.research import (
+    analyze_submission_gate_failures as analyze_gate_failures_impl,
     audit_alpha_research_completion as audit_completion_impl,
     audit_dataset_coverage as audit_dataset_coverage_impl,
     build_alpha_variants as build_variants_impl,
     compact_alpha_research_ledger as compact_ledger_impl,
     diagnose_alpha_research_ledger as diagnose_ledger_impl,
     evaluate_submission_gate,
+    export_alpha_completion_manifest as export_manifest_impl,
+    export_alpha_dataset_lineage_report as export_dataset_lineage_impl,
     export_alpha_evidence_bundle as export_evidence_impl,
+    export_alpha_submission_queue as export_queue_impl,
     export_alpha_strategy_plan as export_strategy_plan_impl,
     export_alpha_research_report as export_report_impl,
     export_qualified_alpha_csv as export_csv_impl,
@@ -19,14 +23,22 @@ from brain_mcp.research import (
 )
 from brain_mcp.research_runner import (
     adapt_alpha_research_run as adapt_run_impl,
+    audit_alpha_evidence_package as audit_evidence_package_impl,
     backfill_datasets_from_field_catalog as backfill_datasets_impl,
     backfill_submission_checks_from_ledger as backfill_checks_impl,
     check_alpha_research_completion_status as completion_status_impl,
+    check_alpha_submission_queue_status as submission_queue_status_impl,
+    control_alpha_research_run as control_run_impl,
+    export_alpha_candidate_report as candidate_report_impl,
+    export_alpha_submission_report as submission_report_impl,
+    export_alpha_research_progress_report as export_progress_report_impl,
     finalize_alpha_research_results as finalize_results_impl,
     get_alpha_research_run_status as get_run_status_impl,
     import_existing_multisimulations as import_multisim_impl,
     import_existing_user_alphas as import_existing_impl,
     prepare_qualified_alphas_from_ledger as prepare_qualified_impl,
+    prime_alpha_research_run as prime_run_impl,
+    preview_alpha_research_batches as preview_batches_impl,
     preflight_alpha_research_run as preflight_impl,
     run_alpha_research_campaign as campaign_impl,
     run_alpha_research_autopilot as autopilot_impl,
@@ -272,6 +284,58 @@ def export_alpha_evidence_bundle(
 
 
 @mcp.tool()
+def export_alpha_completion_manifest(
+    output_path: str = "alpha_research/completion_manifest.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    max_blocker_examples: int = 50,
+) -> Dict[str, Any]:
+    """Export completion evidence and blockers for the 100-alpha objective."""
+    try:
+        return export_manifest_impl(
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+            max_blocker_examples=max_blocker_examples,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_completion_manifest")
+
+
+@mcp.tool()
+def export_alpha_submission_queue(
+    output_path: str = "alpha_research/submission_queue.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    max_per_dataset: int = 25,
+    max_per_template: int = 40,
+) -> Dict[str, Any]:
+    """Export the fixed queue of qualified alphas intended for submission."""
+    try:
+        return export_queue_impl(
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+            max_per_dataset=max_per_dataset,
+            max_per_template=max_per_template,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_submission_queue")
+
+
+@mcp.tool()
 def audit_alpha_dataset_coverage(
     min_sharpe: float = 1.0,
     require_submission_pass: bool = True,
@@ -290,6 +354,31 @@ def audit_alpha_dataset_coverage(
         )
     except Exception as e:
         return handle_tool_error(e, context="audit_alpha_dataset_coverage")
+
+
+@mcp.tool()
+def export_alpha_dataset_lineage_report(
+    output_path: str = "alpha_research/dataset_lineage.json",
+    markdown_path: Optional[str] = "alpha_research/dataset_lineage.md",
+    ledger_path: Optional[str] = None,
+    catalog_path: str = "alpha_research/field_catalog.jsonl",
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Export dataset evidence and inference status for qualified alpha records."""
+    try:
+        return export_dataset_lineage_impl(
+            output_path=output_path,
+            markdown_path=markdown_path,
+            ledger_path=ledger_path,
+            catalog_path=catalog_path,
+            min_sharpe=min_sharpe,
+            require_submission_pass=require_submission_pass,
+            target_count=target_count,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_dataset_lineage_report")
 
 
 @mcp.tool()
@@ -345,6 +434,25 @@ def evaluate_alpha_submission_gate(
         )
     except Exception as e:
         return handle_tool_error(e, context="evaluate_alpha_submission_gate")
+
+
+@mcp.tool()
+def analyze_submission_gate_failures(
+    min_sharpe: float = 1.0,
+    ledger_path: Optional[str] = None,
+    min_records: int = 3,
+    max_examples: int = 20,
+) -> Dict[str, Any]:
+    """Analyze submission-gate failure risk by dataset, template, profile, and field type."""
+    try:
+        return analyze_gate_failures_impl(
+            min_sharpe=min_sharpe,
+            ledger_path=ledger_path,
+            min_records=min_records,
+            max_examples=max_examples,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="analyze_submission_gate_failures")
 
 
 @mcp.tool()
@@ -449,6 +557,8 @@ def step_alpha_research_run(
     poll_existing: bool = True,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     state_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Advance the campaign by polling pending simulations and submitting new batches."""
@@ -458,6 +568,8 @@ def step_alpha_research_run(
             poll_existing=poll_existing,
             max_pending_batches=max_pending_batches,
             pending_timeout_minutes=pending_timeout_minutes,
+            min_priority_score=min_priority_score,
+            max_low_priority_skips=max_low_priority_skips,
             state_path=state_path,
         )
     except Exception as e:
@@ -471,6 +583,99 @@ def get_alpha_research_run_status(state_path: Optional[str] = None) -> Dict[str,
         return get_run_status_impl(state_path=state_path)
     except Exception as e:
         return handle_tool_error(e, context="get_alpha_research_run_status")
+
+
+@mcp.tool()
+def preview_alpha_research_batches(
+    max_batches: int = 10,
+    state_path: Optional[str] = None,
+    output_path: Optional[str] = None,
+    include_expressions: bool = True,
+) -> Dict[str, Any]:
+    """Preview upcoming research batches from local state without API calls."""
+    try:
+        return preview_batches_impl(
+            max_batches=max_batches,
+            state_path=state_path,
+            output_path=output_path,
+            include_expressions=include_expressions,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="preview_alpha_research_batches")
+
+
+@mcp.tool()
+def prime_alpha_research_run(
+    state_path: Optional[str] = None,
+    max_field_candidate_count: int = 200,
+    max_discovery_rounds: int = 20,
+    refresh_operator_cache: bool = False,
+) -> Dict[str, Any]:
+    """Populate local run state with operators, datasets, and fields without submitting simulations."""
+    try:
+        return prime_run_impl(
+            state_path=state_path,
+            max_field_candidate_count=max_field_candidate_count,
+            max_discovery_rounds=max_discovery_rounds,
+            refresh_operator_cache=refresh_operator_cache,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="prime_alpha_research_run")
+
+
+@mcp.tool()
+def export_alpha_candidate_report(
+    output_path: str = "alpha_research/candidate_report.json",
+    state_path: Optional[str] = None,
+    preview_batches: int = 100,
+    min_priority_score: int = 50,
+) -> Dict[str, Any]:
+    """Export a local candidate-pool report from run state and preview scoring."""
+    try:
+        return candidate_report_impl(
+            output_path=output_path,
+            state_path=state_path,
+            preview_batches=preview_batches,
+            min_priority_score=min_priority_score,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_candidate_report")
+
+
+@mcp.tool()
+def export_alpha_research_progress_report(
+    output_path: str = "alpha_research/progress_report.json",
+    state_path: Optional[str] = None,
+    ledger_path: Optional[str] = None,
+    max_preview_batches: int = 5,
+) -> Dict[str, Any]:
+    """Export a local progress report with blockers and recommended next commands."""
+    try:
+        return export_progress_report_impl(
+            output_path=output_path,
+            state_path=state_path,
+            ledger_path=ledger_path,
+            max_preview_batches=max_preview_batches,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_research_progress_report")
+
+
+@mcp.tool()
+def control_alpha_research_run(
+    action: str,
+    state_path: Optional[str] = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Pause, resume, stop, or reactivate a resumable alpha research run."""
+    try:
+        return control_run_impl(
+            action=action,
+            state_path=state_path,
+            reason=reason,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="control_alpha_research_run")
 
 
 @mcp.tool()
@@ -584,6 +789,13 @@ def finalize_alpha_research_results(
     report_path: str = "alpha_research/qualified_alpha_report.md",
     csv_path: str = "alpha_research/qualified_alphas.csv",
     evidence_path: str = "alpha_research/qualified_alpha_evidence.json",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    submission_report_path: str = "alpha_research/submission_report.json",
+    submission_report_markdown_path: str = "alpha_research/submission_report.md",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
     completion_marker_path: str = "alpha_research/COMPLETED.json",
     min_sharpe: float = 1.0,
     target_count: int = 100,
@@ -601,6 +813,13 @@ def finalize_alpha_research_results(
             report_path=report_path,
             csv_path=csv_path,
             evidence_path=evidence_path,
+            manifest_path=manifest_path,
+            queue_path=queue_path,
+            dataset_lineage_path=dataset_lineage_path,
+            dataset_lineage_markdown_path=dataset_lineage_markdown_path,
+            submission_report_path=submission_report_path,
+            submission_report_markdown_path=submission_report_markdown_path,
+            submission_log_path=submission_log_path,
             completion_marker_path=completion_marker_path,
             min_sharpe=min_sharpe,
             target_count=target_count,
@@ -617,16 +836,26 @@ def finalize_alpha_research_results(
 def check_alpha_research_completion_status(
     completion_marker_path: str = "alpha_research/COMPLETED.json",
     final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    require_submitted: bool = False,
     min_sharpe: float = 1.0,
     target_count: int = 100,
     require_submission_pass: bool = True,
     require_unique_expression: bool = True,
 ) -> Dict[str, Any]:
-    """Check whether local marker and final ledger prove objective completion."""
+    """Check whether local marker, manifest, and final ledger prove objective completion."""
     try:
         return completion_status_impl(
             completion_marker_path=completion_marker_path,
             final_ledger_path=final_ledger_path,
+            manifest_path=manifest_path,
+            queue_path=queue_path,
+            dataset_lineage_path=dataset_lineage_path,
+            submission_log_path=submission_log_path,
+            require_submitted=require_submitted,
             min_sharpe=min_sharpe,
             target_count=target_count,
             require_submission_pass=require_submission_pass,
@@ -637,8 +866,46 @@ def check_alpha_research_completion_status(
 
 
 @mcp.tool()
+def audit_alpha_evidence_package(
+    final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    report_path: str = "alpha_research/qualified_alpha_report.md",
+    csv_path: str = "alpha_research/qualified_alphas.csv",
+    evidence_path: str = "alpha_research/qualified_alpha_evidence.json",
+    manifest_path: str = "alpha_research/completion_manifest.json",
+    queue_path: str = "alpha_research/submission_queue.json",
+    dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    submission_report_path: str = "alpha_research/submission_report.json",
+    submission_report_markdown_path: str = "alpha_research/submission_report.md",
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+) -> Dict[str, Any]:
+    """Audit final local evidence package file presence and count consistency."""
+    try:
+        return audit_evidence_package_impl(
+            final_ledger_path=final_ledger_path,
+            report_path=report_path,
+            csv_path=csv_path,
+            evidence_path=evidence_path,
+            manifest_path=manifest_path,
+            queue_path=queue_path,
+            dataset_lineage_path=dataset_lineage_path,
+            dataset_lineage_markdown_path=dataset_lineage_markdown_path,
+            submission_report_path=submission_report_path,
+            submission_report_markdown_path=submission_report_markdown_path,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            require_submission_pass=require_submission_pass,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="audit_alpha_evidence_package")
+
+
+@mcp.tool()
 def prepare_qualified_alphas_from_ledger(
     ledger_path: str = "alpha_research/ledger.final.jsonl",
+    queue_path: Optional[str] = "alpha_research/submission_queue.json",
     min_sharpe: float = 1.0,
     max_records: int = 100,
     require_submission_pass: bool = True,
@@ -651,6 +918,7 @@ def prepare_qualified_alphas_from_ledger(
     try:
         return prepare_qualified_impl(
             ledger_path=ledger_path,
+            queue_path=queue_path,
             min_sharpe=min_sharpe,
             max_records=max_records,
             require_submission_pass=require_submission_pass,
@@ -666,22 +934,66 @@ def prepare_qualified_alphas_from_ledger(
 @mcp.tool()
 def submit_qualified_alphas_from_ledger(
     ledger_path: str = "alpha_research/ledger.final.jsonl",
+    queue_path: Optional[str] = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
     min_sharpe: float = 1.0,
     max_records: int = 100,
     require_submission_pass: bool = True,
     apply_submit: bool = False,
+    force_resubmit: bool = False,
 ) -> Dict[str, Any]:
     """Submit qualified alphas from final ledger; dry-run unless apply_submit=True."""
     try:
         return submit_qualified_impl(
             ledger_path=ledger_path,
+            queue_path=queue_path,
+            submission_log_path=submission_log_path,
             min_sharpe=min_sharpe,
             max_records=max_records,
             require_submission_pass=require_submission_pass,
             apply_submit=apply_submit,
+            force_resubmit=force_resubmit,
         )
     except Exception as e:
         return handle_tool_error(e, context="submit_qualified_alphas_from_ledger")
+
+
+@mcp.tool()
+def check_alpha_submission_queue_status(
+    queue_path: str = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Compare the fixed submission queue with the submission attempt log."""
+    try:
+        return submission_queue_status_impl(
+            queue_path=queue_path,
+            submission_log_path=submission_log_path,
+            target_count=target_count,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="check_alpha_submission_queue_status")
+
+
+@mcp.tool()
+def export_alpha_submission_report(
+    output_path: str = "alpha_research/submission_report.json",
+    markdown_path: Optional[str] = "alpha_research/submission_report.md",
+    queue_path: str = "alpha_research/submission_queue.json",
+    submission_log_path: str = "alpha_research/submission_log.jsonl",
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Export machine-readable and Markdown reports comparing queue and submission log."""
+    try:
+        return submission_report_impl(
+            output_path=output_path,
+            markdown_path=markdown_path,
+            queue_path=queue_path,
+            submission_log_path=submission_log_path,
+            target_count=target_count,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_submission_report")
 
 
 @mcp.tool()
@@ -702,6 +1014,8 @@ def run_alpha_research_campaign(
     max_new_batches: int = 1,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     adapt_every: int = 5,
     sleep_seconds: float = 30.0,
     import_existing_pages: int = 5,
@@ -734,6 +1048,8 @@ def run_alpha_research_campaign(
             max_new_batches=max_new_batches,
             max_pending_batches=max_pending_batches,
             pending_timeout_minutes=pending_timeout_minutes,
+            min_priority_score=min_priority_score,
+            max_low_priority_skips=max_low_priority_skips,
             adapt_every=adapt_every,
             sleep_seconds=sleep_seconds,
             import_existing_pages=import_existing_pages,
@@ -757,6 +1073,8 @@ def run_alpha_research_autopilot(
     max_new_batches: int = 1,
     max_pending_batches: int = 5,
     pending_timeout_minutes: float = 45.0,
+    min_priority_score: Optional[int] = None,
+    max_low_priority_skips: int = 20,
     sleep_seconds: float = 0.0,
     adapt_every: int = 5,
     import_existing_first: bool = True,
@@ -770,6 +1088,8 @@ def run_alpha_research_autopilot(
             max_new_batches=max_new_batches,
             max_pending_batches=max_pending_batches,
             pending_timeout_minutes=pending_timeout_minutes,
+            min_priority_score=min_priority_score,
+            max_low_priority_skips=max_low_priority_skips,
             sleep_seconds=sleep_seconds,
             adapt_every=adapt_every,
             import_existing_first=import_existing_first,
