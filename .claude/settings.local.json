@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__brain-mcp__authenticate",
+      "mcp__brain-mcp__get_platform_setting_options",
+      "mcp__brain-mcp__get_datasets",
+      "mcp__brain-mcp__get_operators",
+      "mcp__brain-mcp__get_datafields",
+      "mcp__brain-mcp__create_multiSim",
+      "mcp__brain-mcp__check_multisimulation_status",
+      "mcp__brain-mcp__lookINTO_SimError_message",
+      "mcp__brain-mcp__search_forum_posts",
+      "WebSearch",
+      "Bash(npx skills *)",
+      "mcp__brain-mcp__create_simulation",
+      "Bash(python *)",
+      "mcp__brain-mcp__read_specific_documentation",
+      "WebFetch(domain:support.worldquantbrain.com)",
+      "mcp__brain-mcp__read_forum_post",
+      "mcp__brain-mcp__get_submission_check",
+      "mcp__brain-mcp__check_correlation",
+      "mcp__brain-mcp__get_alpha_details",
+      "mcp__brain-mcp__submit_alpha",
+      "Bash(xxd)"
+    ]
+  }
+}

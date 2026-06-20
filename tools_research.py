@@ -1,0 +1,780 @@
+from typing import Any, Dict, List, Optional
+
+from app import mcp
+from brain_mcp.research import (
+    audit_alpha_research_completion as audit_completion_impl,
+    audit_dataset_coverage as audit_dataset_coverage_impl,
+    build_alpha_variants as build_variants_impl,
+    compact_alpha_research_ledger as compact_ledger_impl,
+    diagnose_alpha_research_ledger as diagnose_ledger_impl,
+    evaluate_submission_gate,
+    export_alpha_evidence_bundle as export_evidence_impl,
+    export_alpha_strategy_plan as export_strategy_plan_impl,
+    export_alpha_research_report as export_report_impl,
+    export_qualified_alpha_csv as export_csv_impl,
+    propose_research_strategies,
+    record_alpha_candidate as record_candidate_impl,
+    record_multisimulation_results as record_multisim_impl,
+    summarize_alpha_ledger as summarize_ledger_impl,
+)
+from brain_mcp.research_runner import (
+    adapt_alpha_research_run as adapt_run_impl,
+    backfill_datasets_from_field_catalog as backfill_datasets_impl,
+    backfill_submission_checks_from_ledger as backfill_checks_impl,
+    check_alpha_research_completion_status as completion_status_impl,
+    finalize_alpha_research_results as finalize_results_impl,
+    get_alpha_research_run_status as get_run_status_impl,
+    import_existing_multisimulations as import_multisim_impl,
+    import_existing_user_alphas as import_existing_impl,
+    prepare_qualified_alphas_from_ledger as prepare_qualified_impl,
+    preflight_alpha_research_run as preflight_impl,
+    run_alpha_research_campaign as campaign_impl,
+    run_alpha_research_autopilot as autopilot_impl,
+    start_alpha_research_run as start_run_impl,
+    step_alpha_research_run as step_run_impl,
+    submit_qualified_alphas_from_ledger as submit_qualified_impl,
+)
+from error_handler import handle_tool_error
+
+
+@mcp.tool()
+def propose_alpha_research_strategies(
+    dataset_id: str = "",
+    field_ids: Optional[List[str]] = None,
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+) -> Dict[str, Any]:
+    """Propose reusable alpha research templates for one dataset/field set."""
+    try:
+        return propose_research_strategies(
+            dataset_id=dataset_id,
+            field_ids=field_ids,
+            region=region,
+            universe=universe,
+            delay=delay,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="propose_alpha_research_strategies")
+
+
+@mcp.tool()
+def export_alpha_strategy_plan(
+    output_path: str = "alpha_research/alpha_strategy_plan.md",
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+    data_types: Optional[List[str]] = None,
+    dataset_search_terms: Optional[List[str]] = None,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    settings_profile: str = "conservative",
+) -> Dict[str, Any]:
+    """Export a Markdown alpha research strategy plan."""
+    try:
+        return export_strategy_plan_impl(
+            output_path=output_path,
+            region=region,
+            universe=universe,
+            delay=delay,
+            data_types=data_types,
+            dataset_search_terms=dataset_search_terms,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            settings_profile=settings_profile,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_strategy_plan")
+
+
+@mcp.tool()
+def build_alpha_variants(
+    field_id: str,
+    strategy_id: str = "field_momentum",
+    dataset_id: str = "",
+    field_type: str = "MATRIX",
+    max_variants: int = 8,
+) -> Dict[str, Any]:
+    """Build up to 8 FASTEXPR variants for create_multiSim."""
+    try:
+        return build_variants_impl(
+            field_id=field_id,
+            strategy_id=strategy_id,
+            dataset_id=dataset_id,
+            field_type=field_type,
+            max_variants=max_variants,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="build_alpha_variants")
+
+
+@mcp.tool()
+def record_alpha_candidate(
+    alpha_id: str = "",
+    expression: str = "",
+    dataset_id: str = "",
+    details: Optional[Dict[str, Any]] = None,
+    settings: Optional[Dict[str, Any]] = None,
+    source_template: str = "",
+    submission_check: Optional[Dict[str, Any]] = None,
+    ledger_path: Optional[str] = None,
+    include_raw: bool = False,
+) -> Dict[str, Any]:
+    """Record one alpha candidate and its dataset in the research ledger."""
+    try:
+        return record_candidate_impl(
+            alpha_id=alpha_id,
+            expression=expression,
+            dataset_id=dataset_id,
+            details=details,
+            settings=settings,
+            source_template=source_template,
+            submission_check=submission_check,
+            ledger_path=ledger_path,
+            include_raw=include_raw,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="record_alpha_candidate")
+
+
+@mcp.tool()
+def record_multisimulation_results(
+    multisimulation_result: Dict[str, Any],
+    dataset_id: str = "",
+    expressions: Optional[List[str]] = None,
+    settings: Optional[Dict[str, Any]] = None,
+    source_template: str = "",
+    submission_checks_by_alpha_id: Optional[Dict[str, Any]] = None,
+    ledger_path: Optional[str] = None,
+    include_raw: bool = False,
+) -> Dict[str, Any]:
+    """Record all successful alpha candidates from a get_multisimulation_result payload."""
+    try:
+        return record_multisim_impl(
+            multisimulation_result=multisimulation_result,
+            dataset_id=dataset_id,
+            expressions=expressions,
+            settings=settings,
+            source_template=source_template,
+            submission_checks_by_alpha_id=submission_checks_by_alpha_id,
+            ledger_path=ledger_path,
+            include_raw=include_raw,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="record_multisimulation_results")
+
+
+@mcp.tool()
+def summarize_alpha_research_ledger(
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    ledger_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Summarize progress toward finding target_count alphas above min_sharpe."""
+    try:
+        return summarize_ledger_impl(
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            ledger_path=ledger_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="summarize_alpha_research_ledger")
+
+
+@mcp.tool()
+def audit_alpha_research_completion(
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    max_examples: int = 20,
+) -> Dict[str, Any]:
+    """Audit whether the ledger proves the 100-alpha research objective is complete."""
+    try:
+        return audit_completion_impl(
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+            max_examples=max_examples,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="audit_alpha_research_completion")
+
+
+@mcp.tool()
+def export_alpha_research_report(
+    output_path: str = "alpha_research/qualified_alpha_report.md",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export a Markdown report of qualified alphas and dataset coverage."""
+    try:
+        return export_report_impl(
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_research_report")
+
+
+@mcp.tool()
+def export_qualified_alpha_csv(
+    output_path: str = "alpha_research/qualified_alphas.csv",
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export qualified alpha records to CSV."""
+    try:
+        return export_csv_impl(
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_qualified_alpha_csv")
+
+
+@mcp.tool()
+def export_alpha_evidence_bundle(
+    output_path: str = "alpha_research/qualified_alpha_evidence.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export machine-readable evidence for qualified alphas."""
+    try:
+        return export_evidence_impl(
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_evidence_bundle")
+
+
+@mcp.tool()
+def audit_alpha_dataset_coverage(
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    min_alpha_per_dataset: int = 1,
+) -> Dict[str, Any]:
+    """Audit dataset coverage for qualified alphas."""
+    try:
+        return audit_dataset_coverage_impl(
+            min_sharpe=min_sharpe,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            ledger_path=ledger_path,
+            min_alpha_per_dataset=min_alpha_per_dataset,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="audit_alpha_dataset_coverage")
+
+
+@mcp.tool()
+def diagnose_alpha_research_ledger(
+    min_sharpe: float = 1.0,
+    ledger_path: Optional[str] = None,
+    target_count: int = 100,
+) -> Dict[str, Any]:
+    """Diagnose ledger bottlenecks and recommend next research actions."""
+    try:
+        return diagnose_ledger_impl(
+            min_sharpe=min_sharpe,
+            ledger_path=ledger_path,
+            target_count=target_count,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="diagnose_alpha_research_ledger")
+
+
+@mcp.tool()
+def compact_alpha_research_ledger(
+    ledger_path: Optional[str] = None,
+    output_path: str = "alpha_research/ledger.compacted.jsonl",
+) -> Dict[str, Any]:
+    """Write a de-duplicated research ledger copy, keeping strongest records."""
+    try:
+        return compact_ledger_impl(
+            ledger_path=ledger_path,
+            output_path=output_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="compact_alpha_research_ledger")
+
+
+@mcp.tool()
+def evaluate_alpha_submission_gate(
+    details: Dict[str, Any],
+    min_sharpe: float = 1.58,
+    min_fitness: float = 1.0,
+    min_turnover: float = 0.01,
+    max_turnover: float = 0.70,
+    max_correlation: float = 0.70,
+) -> Dict[str, Any]:
+    """Evaluate known submission gates from an alpha details payload."""
+    try:
+        return evaluate_submission_gate(
+            details=details,
+            min_sharpe=min_sharpe,
+            min_fitness=min_fitness,
+            min_turnover=min_turnover,
+            max_turnover=max_turnover,
+            max_correlation=max_correlation,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="evaluate_alpha_submission_gate")
+
+
+@mcp.tool()
+def start_alpha_research_run(
+    instrument_type: str = "EQUITY",
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+    dataset_ids: Optional[List[str]] = None,
+    dataset_search_terms: Optional[List[str]] = None,
+    field_search_terms: Optional[List[str]] = None,
+    strategy_ids: Optional[List[str]] = None,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    neutralization: str = "INDUSTRY",
+    decay: float = 2.0,
+    truncation: float = 0.01,
+    settings_profile: str = "balanced",
+    data_type: str = "MATRIX",
+    data_types: Optional[List[str]] = None,
+    max_datasets: int = 30,
+    max_fields_per_dataset: int = 50,
+    datafield_page_limit: int = 50,
+    max_datafield_pages_per_dataset: int = 3,
+    max_new_batches_per_run: Optional[int] = None,
+    run_submission_checks: bool = True,
+    submission_check_min_sharpe: Optional[float] = None,
+    ledger_path: Optional[str] = None,
+    state_path: Optional[str] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Start a resumable campaign to find and record Sharpe-qualified alphas."""
+    try:
+        return start_run_impl(
+            instrument_type=instrument_type,
+            region=region,
+            universe=universe,
+            delay=delay,
+            dataset_ids=dataset_ids,
+            dataset_search_terms=dataset_search_terms,
+            field_search_terms=field_search_terms,
+            strategy_ids=strategy_ids,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            neutralization=neutralization,
+            decay=decay,
+            truncation=truncation,
+            settings_profile=settings_profile,
+            data_type=data_type,
+            data_types=data_types,
+            max_datasets=max_datasets,
+            max_fields_per_dataset=max_fields_per_dataset,
+            datafield_page_limit=datafield_page_limit,
+            max_datafield_pages_per_dataset=max_datafield_pages_per_dataset,
+            max_new_batches_per_run=max_new_batches_per_run,
+            run_submission_checks=run_submission_checks,
+            submission_check_min_sharpe=submission_check_min_sharpe,
+            ledger_path=ledger_path,
+            state_path=state_path,
+            overwrite=overwrite,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="start_alpha_research_run")
+
+
+@mcp.tool()
+def preflight_alpha_research_run(
+    instrument_type: str = "EQUITY",
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+    dataset_ids: Optional[List[str]] = None,
+    dataset_search_terms: Optional[List[str]] = None,
+    field_search_terms: Optional[List[str]] = None,
+    data_types: Optional[List[str]] = None,
+    strategy_ids: Optional[List[str]] = None,
+    max_dataset_checks: int = 5,
+    field_limit: int = 20,
+) -> Dict[str, Any]:
+    """Check whether the requested alpha research configuration is runnable."""
+    try:
+        return preflight_impl(
+            instrument_type=instrument_type,
+            region=region,
+            universe=universe,
+            delay=delay,
+            dataset_ids=dataset_ids,
+            dataset_search_terms=dataset_search_terms,
+            field_search_terms=field_search_terms,
+            data_types=data_types,
+            strategy_ids=strategy_ids,
+            max_dataset_checks=max_dataset_checks,
+            field_limit=field_limit,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="preflight_alpha_research_run")
+
+
+@mcp.tool()
+def step_alpha_research_run(
+    max_new_batches: int = 1,
+    poll_existing: bool = True,
+    max_pending_batches: int = 5,
+    pending_timeout_minutes: float = 45.0,
+    state_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Advance the campaign by polling pending simulations and submitting new batches."""
+    try:
+        return step_run_impl(
+            max_new_batches=max_new_batches,
+            poll_existing=poll_existing,
+            max_pending_batches=max_pending_batches,
+            pending_timeout_minutes=pending_timeout_minutes,
+            state_path=state_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="step_alpha_research_run")
+
+
+@mcp.tool()
+def get_alpha_research_run_status(state_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return current resumable alpha research run status."""
+    try:
+        return get_run_status_impl(state_path=state_path)
+    except Exception as e:
+        return handle_tool_error(e, context="get_alpha_research_run_status")
+
+
+@mcp.tool()
+def adapt_alpha_research_run(
+    state_path: Optional[str] = None,
+    reset_candidates: bool = True,
+) -> Dict[str, Any]:
+    """Apply ledger diagnostics to the next alpha research run step."""
+    try:
+        return adapt_run_impl(
+            state_path=state_path,
+            reset_candidates=reset_candidates,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="adapt_alpha_research_run")
+
+
+@mcp.tool()
+def import_existing_user_alphas(
+    stage: str = "IS",
+    page_limit: int = 100,
+    max_pages: int = 5,
+    order: Optional[str] = "-dateCreated",
+    hidden: Optional[bool] = None,
+    min_sharpe_for_submission_check: float = 1.0,
+    run_submission_checks: bool = True,
+    ledger_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Import existing account alphas into the research ledger."""
+    try:
+        return import_existing_impl(
+            stage=stage,
+            page_limit=page_limit,
+            max_pages=max_pages,
+            order=order,
+            hidden=hidden,
+            min_sharpe_for_submission_check=min_sharpe_for_submission_check,
+            run_submission_checks=run_submission_checks,
+            ledger_path=ledger_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="import_existing_user_alphas")
+
+
+@mcp.tool()
+def import_existing_multisimulations(
+    simulation_ids: List[str],
+    dataset_id: str = "",
+    source_template: str = "external_multisimulation",
+    ledger_path: str = "alpha_research/ledger.jsonl",
+    run_submission_checks: bool = True,
+    submission_check_min_sharpe: float = 1.0,
+) -> Dict[str, Any]:
+    """Import completed results from existing multisimulation ids/locations into the ledger."""
+    try:
+        return import_multisim_impl(
+            simulation_ids=simulation_ids,
+            dataset_id=dataset_id,
+            source_template=source_template,
+            ledger_path=ledger_path,
+            run_submission_checks=run_submission_checks,
+            submission_check_min_sharpe=submission_check_min_sharpe,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="import_existing_multisimulations")
+
+
+@mcp.tool()
+def backfill_submission_checks_from_ledger(
+    ledger_path: str = "alpha_research/ledger.jsonl",
+    output_path: str = "alpha_research/ledger.checked.jsonl",
+    min_sharpe: float = 1.0,
+    max_records: int = 200,
+    require_missing_only: bool = True,
+) -> Dict[str, Any]:
+    """Fetch submission checks for Sharpe-qualified ledger records."""
+    try:
+        return backfill_checks_impl(
+            ledger_path=ledger_path,
+            output_path=output_path,
+            min_sharpe=min_sharpe,
+            max_records=max_records,
+            require_missing_only=require_missing_only,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="backfill_submission_checks_from_ledger")
+
+
+@mcp.tool()
+def backfill_datasets_from_field_catalog(
+    ledger_path: str = "alpha_research/ledger.jsonl",
+    catalog_path: str = "alpha_research/field_catalog.jsonl",
+    output_path: str = "alpha_research/ledger.datasets.jsonl",
+) -> Dict[str, Any]:
+    """Fill missing ledger dataset evidence by matching expressions to the local field catalog."""
+    try:
+        return backfill_datasets_impl(
+            ledger_path=ledger_path,
+            catalog_path=catalog_path,
+            output_path=output_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="backfill_datasets_from_field_catalog")
+
+
+@mcp.tool()
+def finalize_alpha_research_results(
+    ledger_path: str = "alpha_research/ledger.jsonl",
+    checked_path: str = "alpha_research/ledger.checked.jsonl",
+    final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    report_path: str = "alpha_research/qualified_alpha_report.md",
+    csv_path: str = "alpha_research/qualified_alphas.csv",
+    evidence_path: str = "alpha_research/qualified_alpha_evidence.json",
+    completion_marker_path: str = "alpha_research/COMPLETED.json",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    max_backfill_records: int = 300,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    skip_backfill: bool = False,
+) -> Dict[str, Any]:
+    """Create the final checked, compacted, audited alpha research deliverables."""
+    try:
+        return finalize_results_impl(
+            ledger_path=ledger_path,
+            checked_path=checked_path,
+            final_ledger_path=final_ledger_path,
+            report_path=report_path,
+            csv_path=csv_path,
+            evidence_path=evidence_path,
+            completion_marker_path=completion_marker_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            max_backfill_records=max_backfill_records,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            skip_backfill=skip_backfill,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="finalize_alpha_research_results")
+
+
+@mcp.tool()
+def check_alpha_research_completion_status(
+    completion_marker_path: str = "alpha_research/COMPLETED.json",
+    final_ledger_path: str = "alpha_research/ledger.final.jsonl",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+) -> Dict[str, Any]:
+    """Check whether local marker and final ledger prove objective completion."""
+    try:
+        return completion_status_impl(
+            completion_marker_path=completion_marker_path,
+            final_ledger_path=final_ledger_path,
+            min_sharpe=min_sharpe,
+            target_count=target_count,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="check_alpha_research_completion_status")
+
+
+@mcp.tool()
+def prepare_qualified_alphas_from_ledger(
+    ledger_path: str = "alpha_research/ledger.final.jsonl",
+    min_sharpe: float = 1.0,
+    max_records: int = 100,
+    require_submission_pass: bool = True,
+    name_prefix: str = "WQResearch",
+    tag_prefix: str = "alpha_research",
+    color: Optional[str] = None,
+    apply_changes: bool = False,
+) -> Dict[str, Any]:
+    """Prepare qualified alphas with names/tags; dry-run unless apply_changes=True."""
+    try:
+        return prepare_qualified_impl(
+            ledger_path=ledger_path,
+            min_sharpe=min_sharpe,
+            max_records=max_records,
+            require_submission_pass=require_submission_pass,
+            name_prefix=name_prefix,
+            tag_prefix=tag_prefix,
+            color=color,
+            apply_changes=apply_changes,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="prepare_qualified_alphas_from_ledger")
+
+
+@mcp.tool()
+def submit_qualified_alphas_from_ledger(
+    ledger_path: str = "alpha_research/ledger.final.jsonl",
+    min_sharpe: float = 1.0,
+    max_records: int = 100,
+    require_submission_pass: bool = True,
+    apply_submit: bool = False,
+) -> Dict[str, Any]:
+    """Submit qualified alphas from final ledger; dry-run unless apply_submit=True."""
+    try:
+        return submit_qualified_impl(
+            ledger_path=ledger_path,
+            min_sharpe=min_sharpe,
+            max_records=max_records,
+            require_submission_pass=require_submission_pass,
+            apply_submit=apply_submit,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="submit_qualified_alphas_from_ledger")
+
+
+@mcp.tool()
+def run_alpha_research_campaign(
+    instrument_type: str = "EQUITY",
+    region: str = "USA",
+    universe: str = "TOP3000",
+    delay: int = 1,
+    dataset_ids: Optional[List[str]] = None,
+    dataset_search_terms: Optional[List[str]] = None,
+    field_search_terms: Optional[List[str]] = None,
+    data_types: Optional[List[str]] = None,
+    strategy_ids: Optional[List[str]] = None,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    settings_profile: str = "conservative",
+    max_iterations: int = 50,
+    max_new_batches: int = 1,
+    max_pending_batches: int = 5,
+    pending_timeout_minutes: float = 45.0,
+    adapt_every: int = 5,
+    sleep_seconds: float = 30.0,
+    import_existing_pages: int = 5,
+    max_datasets: int = 30,
+    max_fields_per_dataset: int = 50,
+    datafield_page_limit: int = 50,
+    max_datafield_pages_per_dataset: int = 3,
+    max_new_batches_per_run: Optional[int] = None,
+    state_path: Optional[str] = None,
+    ledger_path: str = "alpha_research/ledger.jsonl",
+    overwrite_state: bool = False,
+    continue_on_preflight_failure: bool = False,
+) -> Dict[str, Any]:
+    """Run preflight, start, autopilot, and finalize as one bounded campaign."""
+    try:
+        return campaign_impl(
+            instrument_type=instrument_type,
+            region=region,
+            universe=universe,
+            delay=delay,
+            dataset_ids=dataset_ids,
+            dataset_search_terms=dataset_search_terms,
+            field_search_terms=field_search_terms,
+            data_types=data_types,
+            strategy_ids=strategy_ids,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            settings_profile=settings_profile,
+            max_iterations=max_iterations,
+            max_new_batches=max_new_batches,
+            max_pending_batches=max_pending_batches,
+            pending_timeout_minutes=pending_timeout_minutes,
+            adapt_every=adapt_every,
+            sleep_seconds=sleep_seconds,
+            import_existing_pages=import_existing_pages,
+            max_datasets=max_datasets,
+            max_fields_per_dataset=max_fields_per_dataset,
+            datafield_page_limit=datafield_page_limit,
+            max_datafield_pages_per_dataset=max_datafield_pages_per_dataset,
+            max_new_batches_per_run=max_new_batches_per_run,
+            state_path=state_path,
+            ledger_path=ledger_path,
+            overwrite_state=overwrite_state,
+            continue_on_preflight_failure=continue_on_preflight_failure,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="run_alpha_research_campaign")
+
+
+@mcp.tool()
+def run_alpha_research_autopilot(
+    max_iterations: int = 20,
+    max_new_batches: int = 1,
+    max_pending_batches: int = 5,
+    pending_timeout_minutes: float = 45.0,
+    sleep_seconds: float = 0.0,
+    adapt_every: int = 5,
+    import_existing_first: bool = True,
+    import_existing_pages: int = 2,
+    state_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run a bounded alpha research loop until audit passes or iteration limit is reached."""
+    try:
+        return autopilot_impl(
+            max_iterations=max_iterations,
+            max_new_batches=max_new_batches,
+            max_pending_batches=max_pending_batches,
+            pending_timeout_minutes=pending_timeout_minutes,
+            sleep_seconds=sleep_seconds,
+            adapt_every=adapt_every,
+            import_existing_first=import_existing_first,
+            import_existing_pages=import_existing_pages,
+            state_path=state_path,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="run_alpha_research_autopilot")
