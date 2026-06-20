@@ -19,12 +19,16 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from brain_mcp.research import (
     STRATEGY_TEMPLATES,
     analyze_submission_gate_failures,
+    audit_alpha_next_batches,
     audit_alpha_research_completion,
     build_alpha_variants,
     compact_alpha_research_ledger,
     diagnose_alpha_research_ledger,
     export_alpha_completion_manifest,
     export_alpha_dataset_lineage_report,
+    export_alpha_next_batch_plan,
+    export_alpha_next_batches,
+    export_alpha_provenance_report,
     export_alpha_research_report,
     export_alpha_evidence_bundle,
     export_alpha_submission_queue,
@@ -271,6 +275,8 @@ def start_alpha_research_run(
         "field_candidates": [],
         "field_cursor": 0,
         "strategy_cursor": 0,
+        "seed_batches": [],
+        "seed_cursor": 0,
         "submitted_keys": [],
         "pending_batches": [],
         "completed_batches": [],
@@ -291,6 +297,7 @@ def step_alpha_research_run(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     state_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Advance a research run by polling and optionally submitting new batches."""
@@ -359,6 +366,32 @@ def step_alpha_research_run(
             "new_batches_submitted": state.get("new_batches_submitted", 0),
             "max_new_batches_per_run": (state.get("config") or {}).get("max_new_batches_per_run"),
         })
+
+    if require_seed_audit_pass:
+        seed_gate = _seed_audit_gate_status(state)
+        if not seed_gate.get("passed"):
+            action = {
+                "type": "seed_audit_gate",
+                "success": False,
+                "error": "Seed audit gate failed; refusing to submit seed batches.",
+                "seed_gate": seed_gate,
+            }
+            actions.append(action)
+            _log_event(state, "seed_audit_gate_failed", action)
+            state["updated_at"] = _now()
+            _save_state(path, state)
+            summary = summarize_alpha_ledger(
+                min_sharpe=float(config["min_sharpe"]),
+                target_count=int(config["target_count"]),
+                ledger_path=config.get("ledger_path"),
+            )
+            return {
+                "success": False,
+                "state_path": str(path),
+                "actions": actions,
+                "summary": summary,
+                "state": _public_state(state),
+            }
 
     submitted = 0
     low_priority_skips = 0
@@ -465,6 +498,9 @@ def get_alpha_research_run_status(state_path: Optional[str] = None) -> Dict[str,
         "failed_batches": len(state.get("failed_batches", [])),
         "dataset_count": len(state.get("datasets", [])),
         "field_candidate_count": len(state.get("field_candidates", [])),
+        "seed_batch_count": len(state.get("seed_batches", [])),
+        "seed_cursor": state.get("seed_cursor", 0),
+        "seed_audit_passed": (state.get("seed_audit_status") or {}).get("passed"),
         "submitted_key_count": len(state.get("submitted_keys", [])),
         "new_batches_submitted": state.get("new_batches_submitted", 0),
         "max_new_batches_per_run": (state.get("config") or {}).get("max_new_batches_per_run"),
@@ -494,7 +530,8 @@ def preview_alpha_research_batches(
     strategies = list(config.get("strategy_ids") or DEFAULT_STRATEGY_IDS)
     if max_batches <= 0:
         return {"success": False, "error": "max_batches must be positive", "state_path": str(path)}
-    if not fields:
+    seed_has_remaining = int(state.get("seed_cursor") or 0) < len(state.get("seed_batches") or [])
+    if not fields and not seed_has_remaining:
         return {
             "success": True,
             "state_path": str(path),
@@ -513,6 +550,15 @@ def preview_alpha_research_batches(
     )
     batches: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    seed_preview = _preview_seed_batch_candidates(
+        state=state,
+        submitted=submitted,
+        planned_keys=planned_keys,
+        max_batches=max_batches,
+        include_expressions=include_expressions,
+    )
+    batches.extend(seed_preview["batches"])
+    skipped.extend(seed_preview["skipped"])
     field_index = int(state.get("field_cursor") or 0)
     strategy_index = int(state.get("strategy_cursor") or 0)
 
@@ -680,6 +726,289 @@ def prime_alpha_research_run(
         "field_candidates_added": len(state.get("field_candidates") or []) - previous_field_count,
         "rounds": rounds,
         "state": _public_state(state),
+    }
+
+
+def import_alpha_next_batches_to_run_state(
+    batch_path: str = "alpha_research/next_batches.json",
+    audit_path: str = "alpha_research/next_batches_audit.json",
+    require_audit_pass: bool = False,
+    state_path: Optional[str] = None,
+    append: bool = True,
+    reset_cursor: bool = True,
+    max_batches: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Import offline next-batches as priority seeds for subsequent live step/campaign runs."""
+    path = _resolve_state_path(state_path)
+    if not path.exists():
+        return {"success": False, "error": f"Research run state not found: {path}", "state_path": str(path)}
+    batch_file = Path(batch_path)
+    if not batch_file.exists():
+        return {
+            "success": False,
+            "error": f"Next batches file not found: {batch_file}",
+            "suggested_command": "python scripts/alpha_research_runner.py next-batches",
+        }
+    try:
+        payload = json.loads(batch_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {"success": False, "error": f"Invalid next batches JSON: {exc}", "batch_path": str(batch_file)}
+
+    audit_file = Path(audit_path)
+    audit_status = _load_next_batches_audit_status(audit_file)
+    if require_audit_pass and not audit_status.get("passed"):
+        return {
+            "success": False,
+            "error": "Next batches audit has not passed.",
+            "batch_path": str(batch_file),
+            "audit_path": str(audit_file),
+            "audit_status": audit_status,
+            "suggested_command": "python scripts/alpha_research_runner.py next-batches-audit --require-operator-catalog",
+        }
+
+    state = _load_state(path)
+    imported = []
+    skipped = []
+    existing_keys = {str(item.get("key") or "") for item in (state.get("seed_batches") or [])}
+    limit = max_batches if max_batches is not None and max_batches >= 0 else None
+    for batch in payload.get("batches") or []:
+        if limit is not None and len(imported) >= limit:
+            break
+        dataset_id = str(batch.get("dataset_id") or "").strip()
+        field_id = str(batch.get("field_id") or "").strip()
+        strategy_id = str(batch.get("strategy_id") or "").strip()
+        field_type = str(batch.get("field_type") or "MATRIX").strip() or "MATRIX"
+        expressions = [str(item).strip() for item in (batch.get("alpha_expressions") or batch.get("expressions") or []) if str(item).strip()]
+        key = str(batch.get("key") or "").strip() or _batch_key(dataset_id, field_id, strategy_id)
+        if not dataset_id or not field_id or not strategy_id:
+            skipped.append({"batch_id": batch.get("batch_id"), "reason": "missing_dataset_field_or_strategy"})
+            continue
+        if len(expressions) != 8:
+            skipped.append({"batch_id": batch.get("batch_id"), "key": key, "reason": "expected_8_expressions", "expression_count": len(expressions)})
+            continue
+        if append and key in existing_keys:
+            skipped.append({"batch_id": batch.get("batch_id"), "key": key, "reason": "already_seeded"})
+            continue
+        imported.append({
+            "seed_batch_id": batch.get("batch_id") or f"seed_{len(imported) + 1:06d}",
+            "key": key,
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "field_name": batch.get("field_name", ""),
+            "field_type": field_type,
+            "strategy_id": strategy_id,
+            "strategy_name": batch.get("strategy_name", ""),
+            "priority_score": batch.get("priority_score"),
+            "priority_reasons": batch.get("source_reasons") or batch.get("priority_reasons") or ["imported_next_batches"],
+            "risk_flags": batch.get("risk_flags") or [],
+            "required_operators": batch.get("required_operators") or [],
+            "expressions": expressions,
+            "imported_at": _now(),
+            "source_batch_path": str(batch_file),
+        })
+        existing_keys.add(key)
+
+    state["seed_batches"] = (list(state.get("seed_batches") or []) + imported) if append else imported
+    if reset_cursor:
+        state["seed_cursor"] = 0
+    else:
+        state.setdefault("seed_cursor", 0)
+    state["seed_audit_status"] = {
+        "audit_path": str(audit_file),
+        "require_audit_pass": require_audit_pass,
+        "checked_at": _now(),
+        "status": audit_status,
+        "passed": audit_status.get("passed") is True,
+    }
+    state["updated_at"] = _now()
+    _log_event(state, "import_next_batches", {
+        "batch_path": str(batch_file),
+        "audit_path": str(audit_file),
+        "require_audit_pass": require_audit_pass,
+        "audit_passed": audit_status.get("passed"),
+        "append": append,
+        "reset_cursor": reset_cursor,
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+    })
+    _save_state(path, state)
+    return {
+        "success": True,
+        "state_path": str(path),
+        "batch_path": str(batch_file),
+        "audit_path": str(audit_file),
+        "require_audit_pass": require_audit_pass,
+        "audit_status": audit_status,
+        "append": append,
+        "reset_cursor": reset_cursor,
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+        "seed_batch_count": len(state.get("seed_batches") or []),
+        "seed_cursor": state.get("seed_cursor", 0),
+        "imported": imported,
+        "skipped": skipped,
+        "state": _public_state(state),
+    }
+
+
+def _load_next_batches_audit_status(audit_file: Path) -> Dict[str, Any]:
+    if not audit_file.exists():
+        return {
+            "exists": False,
+            "passed": False,
+            "reason": "audit_file_missing",
+        }
+    try:
+        payload = json.loads(audit_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {
+            "exists": True,
+            "passed": False,
+            "reason": "invalid_audit_json",
+            "error": str(exc),
+        }
+    passed = payload.get("passed") is True
+    return {
+        "exists": True,
+        "passed": passed,
+        "reason": "passed" if passed else "audit_not_passed",
+        "generated_at": payload.get("generated_at"),
+        "batch_count": payload.get("batch_count"),
+        "passed_batch_count": payload.get("passed_batch_count"),
+        "expression_count": payload.get("expression_count"),
+        "issue_counts": payload.get("issue_counts") or {},
+    }
+
+
+def _seed_audit_gate_status(state: Dict[str, Any]) -> Dict[str, Any]:
+    seeds = list(state.get("seed_batches") or [])
+    cursor = int(state.get("seed_cursor") or 0)
+    remaining = max(len(seeds) - cursor, 0)
+    audit_status = state.get("seed_audit_status") or {}
+    passed = audit_status.get("passed") is True
+    if remaining <= 0:
+        return {
+            "passed": True,
+            "reason": "no_remaining_seed_batches",
+            "seed_batch_count": len(seeds),
+            "seed_cursor": cursor,
+            "remaining_seed_batches": remaining,
+            "seed_audit_status": audit_status,
+        }
+    return {
+        "passed": passed,
+        "reason": "seed_audit_passed" if passed else "remaining_seed_batches_without_passed_audit",
+        "seed_batch_count": len(seeds),
+        "seed_cursor": cursor,
+        "remaining_seed_batches": remaining,
+        "seed_audit_status": audit_status,
+    }
+
+
+def prepare_alpha_seed_batches(
+    state_path: Optional[str] = None,
+    ledger_path: Optional[str] = None,
+    field_catalog_path: str = "alpha_research/field_catalog.jsonl",
+    operators_path: str = "alpha_research/operators.json",
+    plan_output_path: str = "alpha_research/next_batch_plan.json",
+    plan_markdown_path: str = "alpha_research/next_batch_plan.md",
+    batch_output_path: str = "alpha_research/next_batches.json",
+    batch_markdown_path: str = "alpha_research/next_batches.md",
+    audit_output_path: str = "alpha_research/next_batches_audit.json",
+    audit_markdown_path: str = "alpha_research/next_batches_audit.md",
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    max_datasets: int = 12,
+    max_templates: int = 8,
+    max_fields: int = 40,
+    max_batches: int = 20,
+    max_variants: int = 8,
+    exclude_unsupported_operators: bool = True,
+    require_operator_catalog: bool = True,
+    import_to_state: bool = True,
+    replace_seed_queue: bool = True,
+    reset_cursor: bool = True,
+    require_audit_pass: bool = True,
+) -> Dict[str, Any]:
+    """Build, audit, and optionally import seed batches for the live runner."""
+    plan = export_alpha_next_batch_plan(
+        output_path=plan_output_path,
+        markdown_path=plan_markdown_path,
+        ledger_path=ledger_path,
+        field_catalog_path=field_catalog_path,
+        operators_path=operators_path,
+        exclude_unsupported_operators=exclude_unsupported_operators,
+        target_count=target_count,
+        min_sharpe=min_sharpe,
+        max_datasets=max_datasets,
+        max_templates=max_templates,
+        max_fields=max_fields,
+    )
+    if not plan.get("success"):
+        return {
+            "success": False,
+            "stage": "next_plan",
+            "plan": plan,
+            "suggested_command": "python scripts/alpha_research_runner.py prime",
+        }
+
+    batches = export_alpha_next_batches(
+        plan_path=plan_output_path,
+        output_path=batch_output_path,
+        markdown_path=batch_markdown_path,
+        max_batches=max_batches,
+        max_variants=max_variants,
+    )
+    if not batches.get("success"):
+        return {
+            "success": False,
+            "stage": "next_batches",
+            "plan": plan,
+            "batches": batches,
+        }
+
+    audit = audit_alpha_next_batches(
+        batch_path=batch_output_path,
+        output_path=audit_output_path,
+        markdown_path=audit_markdown_path,
+        operators_path=operators_path,
+        expected_variants=max_variants,
+        require_operator_catalog=require_operator_catalog,
+    )
+    import_result: Dict[str, Any] = {"skipped": True, "reason": "import_to_state_false"}
+    if import_to_state:
+        if require_audit_pass and audit.get("passed") is not True:
+            import_result = {
+                "success": False,
+                "skipped": True,
+                "reason": "audit_not_passed",
+                "suggested_command": "python scripts/alpha_research_runner.py next-batches-audit --require-operator-catalog",
+            }
+        else:
+            import_result = import_alpha_next_batches_to_run_state(
+                batch_path=batch_output_path,
+                audit_path=audit_output_path,
+                require_audit_pass=require_audit_pass,
+                state_path=state_path,
+                append=not replace_seed_queue,
+                reset_cursor=reset_cursor,
+                max_batches=max_batches,
+            )
+
+    success = bool(plan.get("success"))
+    success = success and bool(batches.get("success"))
+    success = success and bool(audit.get("success"))
+    success = success and (not require_audit_pass or audit.get("passed") is True)
+    success = success and (not import_to_state or import_result.get("success") is True)
+    return {
+        "success": success,
+        "stage": "complete" if success else "blocked",
+        "state_path": str(_resolve_state_path(state_path)),
+        "plan": plan,
+        "batches": batches,
+        "audit": audit,
+        "import": import_result,
+        "next_command": "python scripts/alpha_research_runner.py preview && python scripts/alpha_research_runner.py step --max-new-batches 1 --require-seed-audit-pass",
     }
 
 
@@ -1335,6 +1664,8 @@ def finalize_alpha_research_results(
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
     dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
+    provenance_markdown_path: str = "alpha_research/alpha_provenance.md",
     submission_report_path: str = "alpha_research/submission_report.json",
     submission_report_markdown_path: str = "alpha_research/submission_report.md",
     submission_log_path: str = "alpha_research/submission_log.jsonl",
@@ -1417,6 +1748,15 @@ def finalize_alpha_research_results(
         require_submission_pass=require_submission_pass,
         target_count=target_count,
     )
+    provenance = export_alpha_provenance_report(
+        output_path=provenance_path,
+        markdown_path=provenance_markdown_path,
+        ledger_path=final_ledger_path,
+        min_sharpe=min_sharpe,
+        target_count=target_count,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+    )
     submission_report = export_alpha_submission_report(
         output_path=submission_report_path,
         markdown_path=submission_report_markdown_path,
@@ -1435,6 +1775,7 @@ def finalize_alpha_research_results(
             manifest_path=manifest_path,
             queue_path=queue_path,
             dataset_lineage_path=dataset_lineage_path,
+            provenance_path=provenance_path,
             submission_report_path=submission_report_path,
             audit=audit,
         )
@@ -1450,6 +1791,7 @@ def finalize_alpha_research_results(
         "manifest": manifest,
         "queue": queue,
         "dataset_lineage": dataset_lineage,
+        "provenance": provenance,
         "submission_report": submission_report,
         "completion_marker": completion_marker,
         "final_ledger_path": final_ledger_path,
@@ -1462,6 +1804,7 @@ def check_alpha_research_completion_status(
     manifest_path: str = "alpha_research/completion_manifest.json",
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
     submission_log_path: str = "alpha_research/submission_log.jsonl",
     require_submitted: bool = False,
     min_sharpe: float = 1.0,
@@ -1508,6 +1851,16 @@ def check_alpha_research_completion_status(
             dataset_lineage = json.loads(dataset_lineage_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             dataset_lineage = {"error": f"Invalid dataset lineage JSON: {exc}"}
+
+    resolved_provenance_path = marker.get("provenance_path") or provenance_path
+    provenance_file = Path(resolved_provenance_path)
+    provenance = {}
+    provenance_exists = provenance_file.exists()
+    if provenance_exists:
+        try:
+            provenance = json.loads(provenance_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            provenance = {"error": f"Invalid provenance JSON: {exc}"}
 
     audit = audit_alpha_research_completion(
         min_sharpe=min_sharpe,
@@ -1572,6 +1925,21 @@ def check_alpha_research_completion_status(
         and dataset_lineage_target == target_count
         and dataset_lineage_missing == 0
     )
+    try:
+        provenance_qualified_count = int(provenance.get("qualified_count") or 0)
+    except (TypeError, ValueError):
+        provenance_qualified_count = 0
+    try:
+        provenance_target_count = int(provenance.get("target_count") or 0)
+    except (TypeError, ValueError):
+        provenance_target_count = 0
+    provenance_ok = bool(
+        provenance_exists
+        and not provenance.get("error")
+        and provenance.get("provenance_complete") is True
+        and provenance_qualified_count >= target_count
+        and provenance_target_count == target_count
+    )
     submission_status: Dict[str, Any] = {}
     submission_ok = True
     if require_submitted:
@@ -1588,6 +1956,7 @@ def check_alpha_research_completion_status(
         and manifest_ok
         and queue_ok
         and dataset_lineage_ok
+        and provenance_ok
         and submission_ok
     )
     missing = []
@@ -1599,6 +1968,8 @@ def check_alpha_research_completion_status(
         missing.append("submission_queue")
     if not dataset_lineage_exists:
         missing.append("dataset_lineage")
+    if not provenance_exists:
+        missing.append("provenance_report")
     if audit.get("achieved") is not True:
         missing.append("passing_final_ledger_audit")
     if manifest_exists and not manifest_ok:
@@ -1607,6 +1978,8 @@ def check_alpha_research_completion_status(
         missing.append("passing_submission_queue")
     if dataset_lineage_exists and not dataset_lineage_ok:
         missing.append("passing_dataset_lineage")
+    if provenance_exists and not provenance_ok:
+        missing.append("passing_provenance_report")
     if require_submitted and not submission_ok:
         missing.append("passing_submission_log")
 
@@ -1629,6 +2002,10 @@ def check_alpha_research_completion_status(
         "dataset_lineage_exists": dataset_lineage_exists,
         "dataset_lineage": dataset_lineage,
         "dataset_lineage_ok": dataset_lineage_ok,
+        "provenance_path": resolved_provenance_path,
+        "provenance_exists": provenance_exists,
+        "provenance": provenance,
+        "provenance_ok": provenance_ok,
         "submission_log_path": submission_log_path,
         "require_submitted": require_submitted,
         "submission_ok": submission_ok,
@@ -1647,6 +2024,8 @@ def audit_alpha_evidence_package(
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
     dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
+    provenance_markdown_path: str = "alpha_research/alpha_provenance.md",
     submission_report_path: str = "alpha_research/submission_report.json",
     submission_report_markdown_path: str = "alpha_research/submission_report.md",
     target_count: int = 100,
@@ -1663,13 +2042,15 @@ def audit_alpha_evidence_package(
         "queue": queue_path,
         "dataset_lineage": dataset_lineage_path,
         "dataset_lineage_markdown": dataset_lineage_markdown_path,
+        "provenance": provenance_path,
+        "provenance_markdown": provenance_markdown_path,
         "submission_report": submission_report_path,
         "submission_report_markdown": submission_report_markdown_path,
     }
     missing_files = [name for name, item in paths.items() if not Path(item).exists()]
     invalid_files: List[Dict[str, Any]] = []
     payloads: Dict[str, Any] = {}
-    for name in ("evidence", "manifest", "queue", "dataset_lineage", "submission_report"):
+    for name in ("evidence", "manifest", "queue", "dataset_lineage", "provenance", "submission_report"):
         path = Path(paths[name])
         if not path.exists():
             continue
@@ -2097,6 +2478,7 @@ def run_alpha_research_campaign(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     adapt_every: int = 5,
     sleep_seconds: float = 30.0,
     import_existing_pages: int = 5,
@@ -2168,6 +2550,7 @@ def run_alpha_research_campaign(
         pending_timeout_minutes=pending_timeout_minutes,
         min_priority_score=min_priority_score,
         max_low_priority_skips=max_low_priority_skips,
+        require_seed_audit_pass=require_seed_audit_pass,
         sleep_seconds=sleep_seconds,
         adapt_every=adapt_every,
         import_existing_first=True,
@@ -2206,6 +2589,7 @@ def run_alpha_research_autopilot(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     sleep_seconds: float = 0.0,
     adapt_every: int = 5,
     import_existing_first: bool = True,
@@ -2297,6 +2681,7 @@ def run_alpha_research_autopilot(
             pending_timeout_minutes=pending_timeout_minutes,
             min_priority_score=min_priority_score,
             max_low_priority_skips=max_low_priority_skips,
+            require_seed_audit_pass=require_seed_audit_pass,
             state_path=str(path),
         )
         audit = step_result.get("audit") or {}
@@ -2309,6 +2694,8 @@ def run_alpha_research_autopilot(
         })
         _log_event(state, "autopilot_iteration", actions[-1])
         final_status = step_result
+        if step_result.get("success") is False:
+            break
 
         if audit.get("achieved") is True:
             break
@@ -2328,7 +2715,7 @@ def run_alpha_research_autopilot(
     status = get_alpha_research_run_status(state_path=str(path))
     exports = _export_completion_artifacts(config) if (status.get("audit") or {}).get("achieved") is True else {}
     return {
-        "success": True,
+        "success": (final_status or {}).get("success") is not False,
         "state_path": str(path),
         "iterations_requested": max_iterations,
         "actions": actions,
@@ -2480,11 +2867,25 @@ def _poll_one_batch(batch: Dict[str, Any]) -> Dict[str, Any]:
         "completed_count": len([item for item in alpha_results if "error" not in item]),
         "failed_count": failed,
     }
+    record_settings = {
+        **(batch.get("settings") or {}),
+        "batch_id": batch.get("batch_id", ""),
+        "batch_key": batch.get("key", ""),
+        "batch_source": batch.get("source", ""),
+        "seed_batch_id": batch.get("seed_batch_id", ""),
+        "dataset_id": batch.get("dataset_id", ""),
+        "field_id": batch.get("field_id", ""),
+        "field_name": batch.get("field_name", ""),
+        "field_type": batch.get("field_type", ""),
+        "strategy_id": batch.get("strategy_id", ""),
+        "multisimulation_id": batch.get("multisimulation_id", ""),
+        "multisimulation_location": batch.get("multisimulation_location", ""),
+    }
     record_result = record_multisimulation_results(
         multisimulation_result=result_payload,
         dataset_id=batch.get("dataset_id", ""),
         expressions=batch.get("expressions", []),
-        settings=batch.get("settings", {}),
+        settings=record_settings,
         source_template=batch.get("strategy_id", ""),
         submission_checks_by_alpha_id=submission_checks_by_alpha_id,
         ledger_path=(batch.get("config") or {}).get("ledger_path"),
@@ -2498,10 +2899,13 @@ def _poll_one_batch(batch: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _next_batch_candidate(state: Dict[str, Any]) -> Dict[str, Any]:
-    _ensure_datasets(state)
     config = state["config"]
     strategies = config.get("strategy_ids") or DEFAULT_STRATEGY_IDS
     submitted = set(state.get("submitted_keys", []))
+    seed_candidate = _next_seed_batch_candidate(state, submitted)
+    if seed_candidate:
+        return seed_candidate
+    _ensure_datasets(state)
 
     while True:
         _ensure_field_candidates(state)
@@ -2596,6 +3000,179 @@ def _next_batch_candidate(state: Dict[str, Any]) -> Dict[str, Any]:
 
         state["field_cursor"] += 1
         state["strategy_cursor"] = 0
+
+
+def _preview_seed_batch_candidates(
+    state: Dict[str, Any],
+    submitted: set,
+    planned_keys: set,
+    max_batches: int,
+    include_expressions: bool,
+) -> Dict[str, Any]:
+    seeds = list(state.get("seed_batches") or [])
+    cursor = int(state.get("seed_cursor") or 0)
+    batches: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    planned_expression_hashes = set()
+    while cursor < len(seeds) and len(batches) < max_batches:
+        seed = seeds[cursor]
+        cursor += 1
+        dataset_id = str(seed.get("dataset_id") or "").strip()
+        field_id = str(seed.get("field_id") or "").strip()
+        strategy_id = str(seed.get("strategy_id") or "").strip()
+        field_type = str(seed.get("field_type") or "MATRIX").strip() or "MATRIX"
+        expressions = [str(item).strip() for item in (seed.get("expressions") or seed.get("alpha_expressions") or []) if str(item).strip()]
+        key = str(seed.get("key") or "").strip() or _batch_key(dataset_id, field_id, strategy_id)
+        if not key or key in submitted or key in planned_keys:
+            skipped.append({"key": key, "reason": "seed_already_submitted_or_planned", "source": "seed_batch"})
+            continue
+        if not dataset_id or not field_id or not strategy_id:
+            skipped.append({"key": key, "reason": "seed_missing_dataset_field_or_strategy", "source": "seed_batch"})
+            continue
+        field = {
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "name": seed.get("field_name", ""),
+            "type": field_type,
+        }
+        if _candidate_is_blacklisted(state, field, strategy_id):
+            skipped.append({"key": key, "reason": "seed_blacklisted_failure_pattern", "source": "seed_batch"})
+            continue
+        if len(expressions) != 8:
+            skipped.append({
+                "key": key,
+                "reason": "seed_invalid_expression_count",
+                "expression_count": len(expressions),
+                "source": "seed_batch",
+            })
+            continue
+        expression_hashes = [expression_fingerprint(expression) for expression in expressions]
+        duplicate_hashes = _duplicate_expression_hashes(state, expressions)
+        duplicate_hashes.extend(sorted(set(expression_hashes) & planned_expression_hashes))
+        duplicate_hashes = sorted(set(duplicate_hashes))
+        if duplicate_hashes:
+            skipped.append({
+                "key": key,
+                "reason": "seed_duplicate_expression",
+                "duplicate_hashes": duplicate_hashes[:5],
+                "source": "seed_batch",
+            })
+            continue
+        planned_keys.add(key)
+        planned_expression_hashes.update(expression_hashes)
+        item = {
+            "order": len(batches) + 1,
+            "key": key,
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "field_name": seed.get("field_name", ""),
+            "field_type": field_type,
+            "strategy_id": strategy_id,
+            "expression_count": len(expressions),
+            "required_operators": seed.get("required_operators") or [],
+            "operator_check": "seed_batch_prescreened",
+            "priority_score": _seed_priority_score(seed.get("priority_score")),
+            "priority_reasons": seed.get("priority_reasons") or ["seed_batch"],
+            "risk_flags": seed.get("risk_flags") or [],
+            "settings_profile": (state.get("config") or {}).get("settings_profile", "balanced"),
+            "reason": "imported_seed_batch_priority_candidate",
+            "source": "seed_batch",
+            "seed_batch_id": seed.get("seed_batch_id"),
+        }
+        if include_expressions:
+            item["expressions"] = expressions
+        batches.append(item)
+    return {"batches": batches, "skipped": skipped}
+
+
+def _next_seed_batch_candidate(state: Dict[str, Any], submitted: set) -> Optional[Dict[str, Any]]:
+    seeds = list(state.get("seed_batches") or [])
+    cursor = int(state.get("seed_cursor") or 0)
+    while cursor < len(seeds):
+        seed = seeds[cursor]
+        state["seed_cursor"] = cursor + 1
+        cursor += 1
+        dataset_id = str(seed.get("dataset_id") or "").strip()
+        field_id = str(seed.get("field_id") or "").strip()
+        strategy_id = str(seed.get("strategy_id") or "").strip()
+        field_type = str(seed.get("field_type") or "MATRIX").strip() or "MATRIX"
+        expressions = [str(item).strip() for item in (seed.get("expressions") or seed.get("alpha_expressions") or []) if str(item).strip()]
+        key = str(seed.get("key") or "").strip() or _batch_key(dataset_id, field_id, strategy_id)
+        if not key or key in submitted:
+            continue
+        field = {
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "name": seed.get("field_name", ""),
+            "type": field_type,
+        }
+        if _candidate_is_blacklisted(state, field, strategy_id):
+            state.setdefault("submitted_keys", []).append(key)
+            submitted.add(key)
+            state.setdefault("failed_batches", []).append({
+                "key": key,
+                "dataset_id": dataset_id,
+                "field_id": field_id,
+                "field_type": field_type,
+                "strategy_id": strategy_id,
+                "failed_at": _now(),
+                "error": "Skipped blacklisted seed failure pattern",
+                "source": "seed_batch",
+            })
+            continue
+        if len(expressions) != 8:
+            state.setdefault("submitted_keys", []).append(key)
+            submitted.add(key)
+            state.setdefault("failed_batches", []).append({
+                "key": key,
+                "dataset_id": dataset_id,
+                "field_id": field_id,
+                "field_type": field_type,
+                "strategy_id": strategy_id,
+                "failed_at": _now(),
+                "error": f"Seed batch must contain exactly 8 expressions; got {len(expressions)}",
+                "source": "seed_batch",
+            })
+            continue
+        duplicate_hashes = _duplicate_expression_hashes(state, expressions)
+        if duplicate_hashes:
+            state.setdefault("submitted_keys", []).append(key)
+            submitted.add(key)
+            state.setdefault("failed_batches", []).append({
+                "key": key,
+                "dataset_id": dataset_id,
+                "field_id": field_id,
+                "field_type": field_type,
+                "strategy_id": strategy_id,
+                "failed_at": _now(),
+                "error": "Skipped duplicate seed expressions",
+                "duplicate_expression_hashes": duplicate_hashes,
+                "source": "seed_batch",
+            })
+            continue
+        return {
+            "key": key,
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "field_name": seed.get("field_name", ""),
+            "field_type": field_type,
+            "strategy_id": strategy_id,
+            "expressions": expressions,
+            "priority_score": _seed_priority_score(seed.get("priority_score")),
+            "priority_reasons": seed.get("priority_reasons") or ["seed_batch"],
+            "risk_flags": seed.get("risk_flags") or [],
+            "source": "seed_batch",
+            "seed_batch_id": seed.get("seed_batch_id"),
+            "required_operators": seed.get("required_operators") or [],
+        }
+    return None
+
+
+def _seed_priority_score(value: Any) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 100
 
 
 def _ensure_datasets(state: Dict[str, Any]) -> None:
@@ -2707,7 +3284,13 @@ def _submit_batch(state: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str,
     record_settings = {
         **settings,
         "settings_profile": config.get("settings_profile", "balanced"),
+        "dataset_id": candidate.get("dataset_id", ""),
+        "field_id": candidate.get("field_id", ""),
+        "field_name": candidate.get("field_name", ""),
         "field_type": candidate.get("field_type", ""),
+        "source": candidate.get("source", "cursor"),
+        "seed_batch_id": candidate.get("seed_batch_id", ""),
+        "seed_audit_passed": (state.get("seed_audit_status") or {}).get("passed"),
     }
     payload = [
         {
@@ -2740,6 +3323,8 @@ def _submit_batch(state: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str,
         "field_type": candidate.get("field_type", ""),
         "strategy_id": candidate["strategy_id"],
         "expressions": candidate["expressions"],
+        "source": candidate.get("source", "cursor"),
+        "seed_batch_id": candidate.get("seed_batch_id", ""),
         "settings": record_settings,
         "multisimulation_id": multisimulation_id,
         "multisimulation_location": location,
@@ -2759,6 +3344,8 @@ def _submit_batch(state: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str,
         "dataset_id": candidate["dataset_id"],
         "field_id": candidate["field_id"],
         "strategy_id": candidate["strategy_id"],
+        "source": candidate.get("source", "cursor"),
+        "seed_batch_id": candidate.get("seed_batch_id", ""),
         "multisimulation_id": multisimulation_id,
         "multisimulation_location": location,
     }
@@ -3544,6 +4131,7 @@ def _write_completion_marker(
     manifest_path: str,
     queue_path: str,
     dataset_lineage_path: str,
+    provenance_path: str,
     submission_report_path: str,
     audit: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -3564,6 +4152,7 @@ def _write_completion_marker(
         "manifest_path": manifest_path,
         "queue_path": queue_path,
         "dataset_lineage_path": dataset_lineage_path,
+        "provenance_path": provenance_path,
         "submission_report_path": submission_report_path,
     }
     path.write_text(json.dumps(marker, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
@@ -3724,6 +4313,9 @@ def _public_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "field_candidate_count": len(state.get("field_candidates", [])),
         "field_cursor": state.get("field_cursor", 0),
         "strategy_cursor": state.get("strategy_cursor", 0),
+        "seed_batch_count": len(state.get("seed_batches", [])),
+        "seed_cursor": state.get("seed_cursor", 0),
+        "seed_audit_passed": (state.get("seed_audit_status") or {}).get("passed"),
         "pending_batches": len(state.get("pending_batches", [])),
         "completed_batches": len(state.get("completed_batches", [])),
         "failed_batches": len(state.get("failed_batches", [])),

@@ -12,6 +12,7 @@ from brain_mcp.research import (
     export_alpha_completion_manifest as export_manifest_impl,
     export_alpha_dataset_lineage_report as export_dataset_lineage_impl,
     export_alpha_evidence_bundle as export_evidence_impl,
+    export_alpha_provenance_report as export_provenance_impl,
     export_alpha_submission_queue as export_queue_impl,
     export_alpha_strategy_plan as export_strategy_plan_impl,
     export_alpha_research_report as export_report_impl,
@@ -34,8 +35,10 @@ from brain_mcp.research_runner import (
     export_alpha_research_progress_report as export_progress_report_impl,
     finalize_alpha_research_results as finalize_results_impl,
     get_alpha_research_run_status as get_run_status_impl,
+    import_alpha_next_batches_to_run_state as import_next_batches_impl,
     import_existing_multisimulations as import_multisim_impl,
     import_existing_user_alphas as import_existing_impl,
+    prepare_alpha_seed_batches as prepare_seed_batches_impl,
     prepare_qualified_alphas_from_ledger as prepare_qualified_impl,
     prime_alpha_research_run as prime_run_impl,
     preview_alpha_research_batches as preview_batches_impl,
@@ -559,6 +562,7 @@ def step_alpha_research_run(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     state_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Advance the campaign by polling pending simulations and submitting new batches."""
@@ -570,6 +574,7 @@ def step_alpha_research_run(
             pending_timeout_minutes=pending_timeout_minutes,
             min_priority_score=min_priority_score,
             max_low_priority_skips=max_low_priority_skips,
+            require_seed_audit_pass=require_seed_audit_pass,
             state_path=state_path,
         )
     except Exception as e:
@@ -793,6 +798,8 @@ def finalize_alpha_research_results(
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
     dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
+    provenance_markdown_path: str = "alpha_research/alpha_provenance.md",
     submission_report_path: str = "alpha_research/submission_report.json",
     submission_report_markdown_path: str = "alpha_research/submission_report.md",
     submission_log_path: str = "alpha_research/submission_log.jsonl",
@@ -817,6 +824,8 @@ def finalize_alpha_research_results(
             queue_path=queue_path,
             dataset_lineage_path=dataset_lineage_path,
             dataset_lineage_markdown_path=dataset_lineage_markdown_path,
+            provenance_path=provenance_path,
+            provenance_markdown_path=provenance_markdown_path,
             submission_report_path=submission_report_path,
             submission_report_markdown_path=submission_report_markdown_path,
             submission_log_path=submission_log_path,
@@ -839,6 +848,7 @@ def check_alpha_research_completion_status(
     manifest_path: str = "alpha_research/completion_manifest.json",
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
     submission_log_path: str = "alpha_research/submission_log.jsonl",
     require_submitted: bool = False,
     min_sharpe: float = 1.0,
@@ -854,6 +864,7 @@ def check_alpha_research_completion_status(
             manifest_path=manifest_path,
             queue_path=queue_path,
             dataset_lineage_path=dataset_lineage_path,
+            provenance_path=provenance_path,
             submission_log_path=submission_log_path,
             require_submitted=require_submitted,
             min_sharpe=min_sharpe,
@@ -866,6 +877,202 @@ def check_alpha_research_completion_status(
 
 
 @mcp.tool()
+def export_alpha_provenance_report(
+    output_path: str = "alpha_research/alpha_provenance.json",
+    markdown_path: str = "alpha_research/alpha_provenance.md",
+    ledger_path: Optional[str] = None,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    require_field_id: bool = False,
+    require_batch_id: bool = False,
+    require_multisimulation_id: bool = False,
+) -> Dict[str, Any]:
+    """Export qualified-alpha provenance coverage report."""
+    try:
+        return export_provenance_impl(
+            output_path=output_path,
+            markdown_path=markdown_path,
+            ledger_path=ledger_path,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            require_submission_pass=require_submission_pass,
+            require_unique_expression=require_unique_expression,
+            require_field_id=require_field_id,
+            require_batch_id=require_batch_id,
+            require_multisimulation_id=require_multisimulation_id,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_provenance_report")
+
+
+@mcp.tool()
+def export_alpha_next_batch_plan(
+    output_path: str = "alpha_research/next_batch_plan.json",
+    markdown_path: str = "alpha_research/next_batch_plan.md",
+    ledger_path: str = "",
+    field_catalog_path: str = "alpha_research/field_catalog.jsonl",
+    operators_path: str = "alpha_research/operators.json",
+    exclude_unsupported_operators: bool = False,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    max_datasets: int = 12,
+    max_templates: int = 8,
+    max_fields: int = 40,
+) -> Dict[str, Any]:
+    """Export an offline next-batch priority plan from ledger and field catalog evidence."""
+    try:
+        from brain_mcp.research import export_alpha_next_batch_plan as export_next_plan_impl
+
+        return export_next_plan_impl(
+            output_path=output_path,
+            markdown_path=markdown_path,
+            ledger_path=ledger_path or None,
+            field_catalog_path=field_catalog_path,
+            operators_path=operators_path,
+            exclude_unsupported_operators=exclude_unsupported_operators,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            max_datasets=max_datasets,
+            max_templates=max_templates,
+            max_fields=max_fields,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_next_batch_plan")
+
+
+@mcp.tool()
+def export_alpha_next_batches(
+    plan_path: str = "alpha_research/next_batch_plan.json",
+    output_path: str = "alpha_research/next_batches.json",
+    markdown_path: str = "alpha_research/next_batches.md",
+    max_batches: int = 20,
+    max_variants: int = 8,
+) -> Dict[str, Any]:
+    """Build concrete alpha-expression batches from next-plan output."""
+    try:
+        from brain_mcp.research import export_alpha_next_batches as export_next_batches_impl
+
+        return export_next_batches_impl(
+            plan_path=plan_path,
+            output_path=output_path,
+            markdown_path=markdown_path,
+            max_batches=max_batches,
+            max_variants=max_variants,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="export_alpha_next_batches")
+
+
+@mcp.tool()
+def audit_alpha_next_batches(
+    batch_path: str = "alpha_research/next_batches.json",
+    output_path: str = "alpha_research/next_batches_audit.json",
+    markdown_path: str = "alpha_research/next_batches_audit.md",
+    operators_path: str = "alpha_research/operators.json",
+    expected_variants: int = 8,
+    require_operator_catalog: bool = False,
+) -> Dict[str, Any]:
+    """Audit generated next-batches before live simulation."""
+    try:
+        from brain_mcp.research import audit_alpha_next_batches as audit_next_batches_impl
+
+        return audit_next_batches_impl(
+            batch_path=batch_path,
+            output_path=output_path,
+            markdown_path=markdown_path,
+            operators_path=operators_path,
+            expected_variants=expected_variants,
+            require_operator_catalog=require_operator_catalog,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="audit_alpha_next_batches")
+
+
+@mcp.tool()
+def import_alpha_next_batches_to_run_state(
+    batch_path: str = "alpha_research/next_batches.json",
+    audit_path: str = "alpha_research/next_batches_audit.json",
+    require_audit_pass: bool = False,
+    state_path: Optional[str] = None,
+    append: bool = True,
+    reset_cursor: bool = True,
+    max_batches: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Import next-batches as priority seed batches for subsequent step/campaign runs."""
+    try:
+        return import_next_batches_impl(
+            batch_path=batch_path,
+            audit_path=audit_path,
+            require_audit_pass=require_audit_pass,
+            state_path=state_path,
+            append=append,
+            reset_cursor=reset_cursor,
+            max_batches=max_batches,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="import_alpha_next_batches_to_run_state")
+
+
+@mcp.tool()
+def prepare_alpha_seed_batches(
+    state_path: Optional[str] = None,
+    ledger_path: Optional[str] = None,
+    field_catalog_path: str = "alpha_research/field_catalog.jsonl",
+    operators_path: str = "alpha_research/operators.json",
+    plan_output_path: str = "alpha_research/next_batch_plan.json",
+    plan_markdown_path: str = "alpha_research/next_batch_plan.md",
+    batch_output_path: str = "alpha_research/next_batches.json",
+    batch_markdown_path: str = "alpha_research/next_batches.md",
+    audit_output_path: str = "alpha_research/next_batches_audit.json",
+    audit_markdown_path: str = "alpha_research/next_batches_audit.md",
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    max_datasets: int = 12,
+    max_templates: int = 8,
+    max_fields: int = 40,
+    max_batches: int = 20,
+    max_variants: int = 8,
+    exclude_unsupported_operators: bool = True,
+    require_operator_catalog: bool = True,
+    import_to_state: bool = True,
+    replace_seed_queue: bool = True,
+    reset_cursor: bool = True,
+    require_audit_pass: bool = True,
+) -> Dict[str, Any]:
+    """Build, audit, and optionally import seed batches for the live runner."""
+    try:
+        return prepare_seed_batches_impl(
+            state_path=state_path,
+            ledger_path=ledger_path,
+            field_catalog_path=field_catalog_path,
+            operators_path=operators_path,
+            plan_output_path=plan_output_path,
+            plan_markdown_path=plan_markdown_path,
+            batch_output_path=batch_output_path,
+            batch_markdown_path=batch_markdown_path,
+            audit_output_path=audit_output_path,
+            audit_markdown_path=audit_markdown_path,
+            target_count=target_count,
+            min_sharpe=min_sharpe,
+            max_datasets=max_datasets,
+            max_templates=max_templates,
+            max_fields=max_fields,
+            max_batches=max_batches,
+            max_variants=max_variants,
+            exclude_unsupported_operators=exclude_unsupported_operators,
+            require_operator_catalog=require_operator_catalog,
+            import_to_state=import_to_state,
+            replace_seed_queue=replace_seed_queue,
+            reset_cursor=reset_cursor,
+            require_audit_pass=require_audit_pass,
+        )
+    except Exception as e:
+        return handle_tool_error(e, context="prepare_alpha_seed_batches")
+
+
+@mcp.tool()
 def audit_alpha_evidence_package(
     final_ledger_path: str = "alpha_research/ledger.final.jsonl",
     report_path: str = "alpha_research/qualified_alpha_report.md",
@@ -875,6 +1082,8 @@ def audit_alpha_evidence_package(
     queue_path: str = "alpha_research/submission_queue.json",
     dataset_lineage_path: str = "alpha_research/dataset_lineage.json",
     dataset_lineage_markdown_path: str = "alpha_research/dataset_lineage.md",
+    provenance_path: str = "alpha_research/alpha_provenance.json",
+    provenance_markdown_path: str = "alpha_research/alpha_provenance.md",
     submission_report_path: str = "alpha_research/submission_report.json",
     submission_report_markdown_path: str = "alpha_research/submission_report.md",
     target_count: int = 100,
@@ -892,6 +1101,8 @@ def audit_alpha_evidence_package(
             queue_path=queue_path,
             dataset_lineage_path=dataset_lineage_path,
             dataset_lineage_markdown_path=dataset_lineage_markdown_path,
+            provenance_path=provenance_path,
+            provenance_markdown_path=provenance_markdown_path,
             submission_report_path=submission_report_path,
             submission_report_markdown_path=submission_report_markdown_path,
             target_count=target_count,
@@ -1016,6 +1227,7 @@ def run_alpha_research_campaign(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     adapt_every: int = 5,
     sleep_seconds: float = 30.0,
     import_existing_pages: int = 5,
@@ -1050,6 +1262,7 @@ def run_alpha_research_campaign(
             pending_timeout_minutes=pending_timeout_minutes,
             min_priority_score=min_priority_score,
             max_low_priority_skips=max_low_priority_skips,
+            require_seed_audit_pass=require_seed_audit_pass,
             adapt_every=adapt_every,
             sleep_seconds=sleep_seconds,
             import_existing_pages=import_existing_pages,
@@ -1075,6 +1288,7 @@ def run_alpha_research_autopilot(
     pending_timeout_minutes: float = 45.0,
     min_priority_score: Optional[int] = None,
     max_low_priority_skips: int = 20,
+    require_seed_audit_pass: bool = False,
     sleep_seconds: float = 0.0,
     adapt_every: int = 5,
     import_existing_first: bool = True,
@@ -1090,6 +1304,7 @@ def run_alpha_research_autopilot(
             pending_timeout_minutes=pending_timeout_minutes,
             min_priority_score=min_priority_score,
             max_low_priority_skips=max_low_priority_skips,
+            require_seed_audit_pass=require_seed_audit_pass,
             sleep_seconds=sleep_seconds,
             adapt_every=adapt_every,
             import_existing_first=import_existing_first,

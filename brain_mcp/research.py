@@ -175,6 +175,70 @@ STRATEGY_TEMPLATES: List[Dict[str, Any]] = [
             "rank(ts_delta(ts_mean(ts_backfill({field}, 252), 66), 66))",
         ],
     },
+    {
+        "id": "field_zscore_reversion",
+        "name": "Z-score field reversion",
+        "rationale": "Fade statistically stretched field levels after backfill and smoothing.",
+        "required_operators": ["rank", "ts_backfill", "ts_zscore", "ts_mean", "ts_rank"],
+        "variant_expressions": [
+            "-rank(ts_zscore(ts_backfill({field}, 252), 22))",
+            "-rank(ts_zscore(ts_backfill({field}, 252), 66))",
+            "-rank(ts_zscore(ts_mean(ts_backfill({field}, 252), 5), 22))",
+            "-rank(ts_zscore(ts_mean(ts_backfill({field}, 252), 22), 66))",
+            "-rank(ts_rank(ts_zscore(ts_backfill({field}, 252), 22), 66))",
+            "-rank(ts_rank(ts_zscore(ts_mean(ts_backfill({field}, 252), 5), 66), 120))",
+            "rank(ts_zscore(ts_backfill({field}, 252), 22))",
+            "rank(ts_zscore(ts_mean(ts_backfill({field}, 252), 22), 120))",
+        ],
+    },
+    {
+        "id": "field_decay_trend",
+        "name": "Decay-smoothed field trend",
+        "rationale": "Use decay-smoothed field changes to keep trend signals while reducing turnover.",
+        "required_operators": ["rank", "ts_backfill", "ts_delta", "ts_decay_linear", "ts_rank"],
+        "variant_expressions": [
+            "rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 5), 22))",
+            "rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 22), 66))",
+            "rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 66), 120))",
+            "rank(ts_rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 5), 22), 66))",
+            "rank(ts_rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 22), 66), 120))",
+            "-rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 5), 22))",
+            "-rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 22), 66))",
+            "-rank(ts_rank(ts_decay_linear(ts_delta(ts_backfill({field}, 252), 22), 66), 120))",
+        ],
+    },
+    {
+        "id": "field_volatility_scaled",
+        "name": "Volatility-scaled field signal",
+        "rationale": "Scale field changes by their own recent volatility to reduce noisy tails.",
+        "required_operators": ["rank", "ts_backfill", "ts_delta", "ts_std_dev", "ts_mean"],
+        "variant_expressions": [
+            "rank(ts_delta(ts_backfill({field}, 252), 5) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 5), 66)))",
+            "rank(ts_delta(ts_backfill({field}, 252), 22) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 5), 66)))",
+            "rank(ts_delta(ts_backfill({field}, 252), 66) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 22), 120)))",
+            "-rank(ts_delta(ts_backfill({field}, 252), 5) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 5), 66)))",
+            "-rank(ts_delta(ts_backfill({field}, 252), 22) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 22), 120)))",
+            "rank(ts_mean(ts_delta(ts_backfill({field}, 252), 5), 22) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 5), 66)))",
+            "rank(ts_mean(ts_delta(ts_backfill({field}, 252), 22), 66) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 22), 120)))",
+            "-rank(ts_mean(ts_delta(ts_backfill({field}, 252), 22), 66) / (1 + ts_std_dev(ts_delta(ts_backfill({field}, 252), 22), 120)))",
+        ],
+    },
+    {
+        "id": "field_group_neutralized",
+        "name": "Group-neutralized field signal",
+        "rationale": "Neutralize field signals by sector, industry, or subindustry to lower crowding and correlation risk.",
+        "required_operators": ["rank", "ts_backfill", "ts_delta", "ts_mean", "ts_rank", "group_neutralize"],
+        "variant_expressions": [
+            "group_neutralize(rank(ts_delta(ts_backfill({field}, 252), 5)), sector)",
+            "group_neutralize(rank(ts_delta(ts_backfill({field}, 252), 22)), industry)",
+            "group_neutralize(rank(ts_delta(ts_backfill({field}, 252), 66)), subindustry)",
+            "group_neutralize(-rank(ts_delta(ts_backfill({field}, 252), 5)), sector)",
+            "group_neutralize(-rank(ts_delta(ts_backfill({field}, 252), 22)), industry)",
+            "group_neutralize(rank(ts_mean(ts_backfill({field}, 252), 22)), industry)",
+            "group_neutralize(rank(ts_rank(ts_backfill({field}, 252), 120)), subindustry)",
+            "group_neutralize(-rank(ts_rank(ts_backfill({field}, 252), 120)), subindustry)",
+        ],
+    },
 ]
 
 
@@ -730,6 +794,16 @@ def export_qualified_alpha_csv(
         "margin",
         "submission_passed",
         "source_template",
+        "source",
+        "seed_batch_id",
+        "batch_id",
+        "batch_key",
+        "field_id",
+        "field_name",
+        "field_type",
+        "multisimulation_id",
+        "multisimulation_location",
+        "seed_audit_passed",
         "expression",
         "expression_hash",
     ]
@@ -738,6 +812,7 @@ def export_qualified_alpha_csv(
         writer.writeheader()
         for record in records:
             metrics = record.get("metrics") or {}
+            provenance = _record_provenance(record)
             writer.writerow({
                 "alpha_id": record.get("alpha_id"),
                 "dataset_id": record.get("dataset_id"),
@@ -748,10 +823,52 @@ def export_qualified_alpha_csv(
                 "margin": metrics.get("margin"),
                 "submission_passed": _record_submission_passed(record),
                 "source_template": record.get("source_template"),
+                "source": provenance.get("source"),
+                "seed_batch_id": provenance.get("seed_batch_id"),
+                "batch_id": provenance.get("batch_id"),
+                "batch_key": provenance.get("batch_key"),
+                "field_id": provenance.get("field_id"),
+                "field_name": provenance.get("field_name"),
+                "field_type": provenance.get("field_type"),
+                "multisimulation_id": provenance.get("multisimulation_id"),
+                "multisimulation_location": provenance.get("multisimulation_location"),
+                "seed_audit_passed": provenance.get("seed_audit_passed"),
                 "expression": record.get("expression"),
                 "expression_hash": record.get("expression_hash") or expression_fingerprint(record.get("expression") or ""),
             })
     return {"success": True, "csv_path": str(path), "qualified_count": len(records)}
+
+
+def _record_provenance(record: Dict[str, Any]) -> Dict[str, Any]:
+    settings = record.get("settings") or {}
+    return {
+        "source": _first_provenance_value(settings, record, "source", "batch_source"),
+        "seed_batch_id": _first_provenance_value(settings, record, "seed_batch_id"),
+        "batch_id": _first_provenance_value(settings, record, "batch_id"),
+        "batch_key": _first_provenance_value(settings, record, "batch_key", "key"),
+        "dataset_id": _first_provenance_value(settings, record, "dataset_id"),
+        "field_id": _first_provenance_value(settings, record, "field_id", "fieldId"),
+        "field_name": _first_provenance_value(settings, record, "field_name", "fieldName"),
+        "field_type": _first_provenance_value(settings, record, "field_type", "fieldType"),
+        "strategy_id": _first_provenance_value(settings, record, "strategy_id", "source_template"),
+        "multisimulation_id": _first_provenance_value(settings, record, "multisimulation_id", "simulation_id"),
+        "multisimulation_location": _first_provenance_value(settings, record, "multisimulation_location", "simulation_location"),
+        "seed_audit_passed": _first_provenance_value(settings, record, "seed_audit_passed"),
+    }
+
+
+def _first_provenance_value(settings: Dict[str, Any], record: Dict[str, Any], *names: str) -> Any:
+    for container in (settings, record):
+        if not isinstance(container, dict):
+            continue
+        for name in names:
+            value = container.get(name)
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            return value
+    return ""
 
 
 def export_alpha_completion_manifest(
@@ -787,6 +904,7 @@ def export_alpha_completion_manifest(
             "datasets": record.get("datasets") or [],
             "expression_hash": record.get("expression_hash") or expression_fingerprint(record.get("expression") or ""),
             "source_template": record.get("source_template"),
+            "provenance": _record_provenance(record),
             "settings": record.get("settings") or {},
             "metrics": {
                 "sharpe": metrics.get("sharpe"),
@@ -932,6 +1050,7 @@ def export_alpha_submission_queue(
             "datasets": datasets,
             "expression_hash": expr_hash,
             "source_template": template,
+            "provenance": _record_provenance(record),
             "settings_profile": (record.get("settings") or {}).get("settingsProfile")
                 or (record.get("settings") or {}).get("settings_profile"),
             "metrics": {
@@ -1026,6 +1145,7 @@ def export_alpha_evidence_bundle(
             "submission_gate": record.get("submission_gate") or {},
             "submission_check": record.get("submission_check") or {},
             "source_template": record.get("source_template"),
+            "provenance": _record_provenance(record),
             "settings": record.get("settings") or {},
             "recorded_at": record.get("recorded_at"),
         })
@@ -1052,6 +1172,166 @@ def export_alpha_evidence_bundle(
         "achieved": bundle["achieved"],
         "evidence_count": len(evidence),
     }
+
+
+def export_alpha_provenance_report(
+    output_path: str = "alpha_research/alpha_provenance.json",
+    markdown_path: str = "alpha_research/alpha_provenance.md",
+    min_sharpe: float = 1.0,
+    target_count: int = 100,
+    require_submission_pass: bool = True,
+    require_unique_expression: bool = True,
+    ledger_path: Optional[str] = None,
+    require_field_id: bool = False,
+    require_batch_id: bool = False,
+    require_multisimulation_id: bool = False,
+) -> Dict[str, Any]:
+    """Export provenance coverage for counted qualified alpha records."""
+    records = _qualified_records(
+        min_sharpe=min_sharpe,
+        require_submission_pass=require_submission_pass,
+        require_unique_expression=require_unique_expression,
+        ledger_path=ledger_path,
+    )[:target_count]
+    coverage = {
+        "alpha_id": 0,
+        "dataset": 0,
+        "field_id": 0,
+        "source": 0,
+        "seed_batch_id": 0,
+        "batch_id": 0,
+        "batch_key": 0,
+        "multisimulation_id": 0,
+        "multisimulation_location": 0,
+    }
+    missing_examples: Dict[str, List[Dict[str, Any]]] = {
+        "dataset": [],
+        "field_id": [],
+        "batch_id": [],
+        "multisimulation_id": [],
+        "seed_batch_id": [],
+    }
+    items = []
+    for record in records:
+        metrics = record.get("metrics") or {}
+        provenance = _record_provenance(record)
+        datasets = _compact(record.get("datasets") or [record.get("dataset_id"), provenance.get("dataset_id")])
+        source = str(provenance.get("source") or "")
+        checks = {
+            "alpha_id": bool(str(record.get("alpha_id") or "").strip()),
+            "dataset": bool(datasets),
+            "field_id": bool(str(provenance.get("field_id") or "").strip()),
+            "source": bool(source),
+            "seed_batch_id": bool(str(provenance.get("seed_batch_id") or "").strip()),
+            "batch_id": bool(str(provenance.get("batch_id") or "").strip()),
+            "batch_key": bool(str(provenance.get("batch_key") or "").strip()),
+            "multisimulation_id": bool(str(provenance.get("multisimulation_id") or "").strip()),
+            "multisimulation_location": bool(str(provenance.get("multisimulation_location") or "").strip()),
+        }
+        for key, passed in checks.items():
+            if passed:
+                coverage[key] += 1
+        item = {
+            "alpha_id": record.get("alpha_id"),
+            "dataset_id": record.get("dataset_id"),
+            "datasets": datasets,
+            "source_template": record.get("source_template"),
+            "expression_hash": record.get("expression_hash") or expression_fingerprint(record.get("expression") or ""),
+            "provenance": provenance,
+            "sharpe": metrics.get("sharpe"),
+            "checks": checks,
+        }
+        if not checks["dataset"] and len(missing_examples["dataset"]) < 25:
+            missing_examples["dataset"].append(item)
+        if require_field_id and not checks["field_id"] and len(missing_examples["field_id"]) < 25:
+            missing_examples["field_id"].append(item)
+        if require_batch_id and not checks["batch_id"] and len(missing_examples["batch_id"]) < 25:
+            missing_examples["batch_id"].append(item)
+        if require_multisimulation_id and not checks["multisimulation_id"] and len(missing_examples["multisimulation_id"]) < 25:
+            missing_examples["multisimulation_id"].append(item)
+        if source == "seed_batch" and not checks["seed_batch_id"] and len(missing_examples["seed_batch_id"]) < 25:
+            missing_examples["seed_batch_id"].append(item)
+        items.append(item)
+
+    required_missing = {
+        "dataset": len(missing_examples["dataset"]),
+        "field_id": len(missing_examples["field_id"]) if require_field_id else 0,
+        "batch_id": len(missing_examples["batch_id"]) if require_batch_id else 0,
+        "multisimulation_id": len(missing_examples["multisimulation_id"]) if require_multisimulation_id else 0,
+        "seed_batch_id": len(missing_examples["seed_batch_id"]),
+    }
+    report = {
+        "success": True,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ledger_path": str(_resolve_ledger_path(ledger_path)),
+        "target_count": target_count,
+        "min_sharpe": min_sharpe,
+        "require_submission_pass": require_submission_pass,
+        "require_unique_expression": require_unique_expression,
+        "require_field_id": require_field_id,
+        "require_batch_id": require_batch_id,
+        "require_multisimulation_id": require_multisimulation_id,
+        "qualified_count": len(records),
+        "provenance_complete": len(records) >= target_count and all(count == 0 for count in required_missing.values()),
+        "coverage": coverage,
+        "required_missing": required_missing,
+        "missing_examples": missing_examples,
+        "records": items,
+    }
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    if markdown_path:
+        markdown = Path(markdown_path)
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(_render_alpha_provenance_markdown(report), encoding="utf-8")
+        report["markdown_path"] = str(markdown)
+    report["output_path"] = str(path)
+    return report
+
+
+def _render_alpha_provenance_markdown(report: Dict[str, Any]) -> str:
+    lines = [
+        "# Alpha Provenance Report",
+        "",
+        f"- Generated at: {report.get('generated_at')}",
+        f"- Qualified count: {report.get('qualified_count')}",
+        f"- Target count: {report.get('target_count')}",
+        f"- Provenance complete: {report.get('provenance_complete')}",
+        "",
+        "## Coverage",
+        "",
+        "| Field | Count |",
+        "|---|---:|",
+    ]
+    for key, count in (report.get("coverage") or {}).items():
+        lines.append(f"| `{key}` | {count} |")
+    lines.extend([
+        "",
+        "## Required missing",
+        "",
+        "| Field | Missing examples |",
+        "|---|---:|",
+    ])
+    for key, count in (report.get("required_missing") or {}).items():
+        lines.append(f"| `{key}` | {count} |")
+    lines.extend([
+        "",
+        "## Alpha provenance",
+        "",
+        "| Rank | Alpha | Dataset | Template | Source | Seed batch | Field | Multisim | Sharpe |",
+        "|---:|---|---|---|---|---|---|---|---:|",
+    ])
+    for index, item in enumerate(report.get("records") or [], start=1):
+        provenance = item.get("provenance") or {}
+        lines.append(
+            f"| {index} | {_md_cell(item.get('alpha_id'))} | {_md_cell(', '.join(item.get('datasets') or []))} | "
+            f"{_md_cell(item.get('source_template'))} | {_md_cell(provenance.get('source'))} | "
+            f"{_md_cell(provenance.get('seed_batch_id'))} | {_md_cell(provenance.get('field_id'))} | "
+            f"{_md_cell(provenance.get('multisimulation_id'))} | {item.get('sharpe')} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def audit_dataset_coverage(
@@ -1134,6 +1414,7 @@ def export_alpha_dataset_lineage_report(
             "dataset_source": source,
             "expression_hash": record.get("expression_hash") or expression_fingerprint(expression),
             "source_template": record.get("source_template"),
+            "provenance": _record_provenance(record),
             "sharpe": sharpe,
             "submission_passed": _record_submission_passed(record),
         }
@@ -1985,6 +2266,953 @@ def _best_stat_keys(stats: Dict[str, Dict[str, Any]], limit: int) -> List[str]:
         if len(out) >= limit:
             break
     return out
+
+
+def export_alpha_next_batch_plan(
+    output_path: str = "alpha_research/next_batch_plan.json",
+    markdown_path: str = "alpha_research/next_batch_plan.md",
+    ledger_path: Optional[str] = None,
+    field_catalog_path: str = "alpha_research/field_catalog.jsonl",
+    operators_path: str = "alpha_research/operators.json",
+    exclude_unsupported_operators: bool = False,
+    target_count: int = 100,
+    min_sharpe: float = 1.0,
+    max_datasets: int = 12,
+    max_templates: int = 8,
+    max_fields: int = 40,
+) -> Dict[str, Any]:
+    """Export an offline next-batch priority plan from ledger and field catalog evidence."""
+    resolved_ledger_path = _resolve_ledger_path(ledger_path)
+    ledger_records = _read_jsonl(resolved_ledger_path)
+    catalog_file = Path(field_catalog_path)
+    field_records = _read_jsonl(catalog_file) if catalog_file.exists() else []
+    operator_load = _load_operator_names(operators_path)
+    operator_names = set(operator_load.get("operator_names") or [])
+    operator_catalog_exists = bool(operator_load.get("exists"))
+
+    dataset_stats: Dict[str, Dict[str, Any]] = {}
+    template_stats: Dict[str, Dict[str, Any]] = {}
+    field_stats: Dict[str, Dict[str, Any]] = {}
+    qualified_hashes = set()
+    attempted_fields = set()
+
+    for record in ledger_records:
+        metrics = record.get("metrics") or {}
+        sharpe = _to_float(metrics.get("sharpe"))
+        fitness = _to_float(metrics.get("fitness"))
+        turnover = _to_float(metrics.get("turnover"))
+        submission_passed = _record_submission_passed(record)
+        sharpe_qualified = sharpe is not None and sharpe > min_sharpe
+        counted = sharpe_qualified and submission_passed
+        if counted:
+            expression_hash = record.get("expression_hash") or expression_fingerprint(record.get("expression") or "")
+            if expression_hash:
+                qualified_hashes.add(expression_hash)
+
+        dataset_ids = _compact(record.get("datasets") or [record.get("dataset_id")])
+        if not dataset_ids:
+            dataset_ids = ["unknown"]
+        for dataset_id in dataset_ids:
+            _update_next_plan_stats(
+                dataset_stats,
+                dataset_id,
+                sharpe=sharpe,
+                fitness=fitness,
+                turnover=turnover,
+                submission_passed=submission_passed,
+                counted=counted,
+                failure_reasons=_submission_failure_reasons(record),
+            )
+
+        template_id = str(record.get("source_template") or "unknown")
+        _update_next_plan_stats(
+            template_stats,
+            template_id,
+            sharpe=sharpe,
+            fitness=fitness,
+            turnover=turnover,
+            submission_passed=submission_passed,
+            counted=counted,
+            failure_reasons=_submission_failure_reasons(record),
+        )
+
+        field_id = _record_field_id(record)
+        if field_id:
+            attempted_fields.add(field_id)
+            _update_next_plan_stats(
+                field_stats,
+                field_id,
+                sharpe=sharpe,
+                fitness=fitness,
+                turnover=turnover,
+                submission_passed=submission_passed,
+                counted=counted,
+                failure_reasons=_submission_failure_reasons(record),
+            )
+
+    dataset_rank = _rank_next_plan_stats(dataset_stats, max_datasets)
+    template_rank = _rank_next_plan_stats(template_stats, max_templates)
+    template_rank, filtered_templates = _filter_template_rank_by_operator_support(
+        template_rank,
+        operator_names=operator_names,
+        operator_catalog_exists=operator_catalog_exists,
+        exclude_unsupported_operators=exclude_unsupported_operators,
+    )
+    known_template_ids = {item.get("key") for item in template_rank}
+    for template in STRATEGY_TEMPLATES:
+        template_id = template.get("id")
+        if not template_id or template_id in known_template_ids:
+            continue
+        operator_support = _template_operator_support(template_id, operator_names, operator_catalog_exists)
+        if exclude_unsupported_operators and operator_support.get("known_unsupported"):
+            filtered_templates.append({
+                "key": template_id,
+                "reason": "operator_not_in_catalog",
+                "operator_support": operator_support,
+            })
+            continue
+        template_rank.append({
+            "key": template_id,
+            "priority_score": 10.0,
+            "attempts": 0,
+            "qualified_count": 0,
+            "submission_passed": 0,
+            "best_sharpe": None,
+            "avg_sharpe": None,
+            "avg_fitness": None,
+            "avg_turnover": None,
+            "top_failure_reasons": [],
+            "reason": "untried_strategy_family",
+            "operator_support": operator_support,
+        })
+        if len(template_rank) >= max_templates:
+            break
+    template_rank = template_rank[:max_templates]
+
+    field_rank = _rank_catalog_fields(
+        field_records=field_records,
+        dataset_rank=dataset_rank,
+        field_stats=field_stats,
+        attempted_fields=attempted_fields,
+        limit=max_fields,
+    )
+    next_batches = _build_next_batch_recommendations(field_rank, template_rank, max_fields)
+
+    qualified_count = len(qualified_hashes)
+    remaining = max(target_count - qualified_count, 0)
+    result = {
+        "success": True,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "ledger_path": str(resolved_ledger_path),
+        "field_catalog_path": field_catalog_path,
+        "field_catalog_exists": catalog_file.exists(),
+        "operators_path": operators_path,
+        "operator_catalog_exists": operator_catalog_exists,
+        "operator_count": len(operator_names),
+        "exclude_unsupported_operators": exclude_unsupported_operators,
+        "ledger_record_count": len(ledger_records),
+        "field_catalog_record_count": len(field_records),
+        "target_count": target_count,
+        "min_sharpe": min_sharpe,
+        "qualified_submission_passed_count": qualified_count,
+        "remaining_count": remaining,
+        "recommended_datasets": dataset_rank,
+        "recommended_templates": template_rank[:max_templates],
+        "filtered_templates": filtered_templates,
+        "recommended_fields": field_rank,
+        "next_batches": next_batches,
+        "next_actions": _next_plan_actions(ledger_records, field_records, remaining),
+    }
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+    if markdown_path:
+        markdown = Path(markdown_path)
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(_render_next_batch_plan_markdown(result), encoding="utf-8")
+        result["markdown_path"] = str(markdown)
+    result["output_path"] = str(output)
+    return result
+
+
+def export_alpha_next_batches(
+    plan_path: str = "alpha_research/next_batch_plan.json",
+    output_path: str = "alpha_research/next_batches.json",
+    markdown_path: str = "alpha_research/next_batches.md",
+    max_batches: int = 20,
+    max_variants: int = 8,
+) -> Dict[str, Any]:
+    """Build concrete alpha-expression batches from a next-batch priority plan."""
+    plan_file = Path(plan_path)
+    if not plan_file.exists():
+        return {
+            "success": False,
+            "error": f"Plan file does not exist: {plan_path}",
+            "suggested_command": "python scripts/alpha_research_runner.py next-plan",
+        }
+    try:
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {"success": False, "error": f"Invalid plan JSON: {exc}", "plan_path": plan_path}
+
+    generated = []
+    skipped = []
+    seen_expressions = set()
+    for item in (plan.get("next_batches") or [])[:max_batches]:
+        field_id = str(item.get("field_id") or "").strip()
+        strategy_id = str(item.get("strategy_id") or "").strip()
+        dataset_id = str(item.get("dataset_id") or "").strip()
+        field_type = str(item.get("field_type") or "MATRIX").strip() or "MATRIX"
+        if not field_id or not strategy_id:
+            skipped.append({"item": item, "reason": "missing_field_or_strategy"})
+            continue
+        variants = build_alpha_variants(
+            field_id=field_id,
+            strategy_id=strategy_id,
+            dataset_id=dataset_id,
+            field_type=field_type,
+            max_variants=max_variants,
+        )
+        if variants.get("error"):
+            skipped.append({"item": item, "reason": variants.get("error"), "valid_strategy_ids": variants.get("valid_strategy_ids")})
+            continue
+        expressions = []
+        for expression in variants.get("alpha_expressions") or []:
+            fingerprint = expression_fingerprint(expression)
+            if fingerprint in seen_expressions:
+                continue
+            seen_expressions.add(fingerprint)
+            expressions.append(expression)
+        if not expressions:
+            skipped.append({"item": item, "reason": "all_expressions_duplicate"})
+            continue
+        generated.append({
+            "batch_id": f"next_batch_{len(generated) + 1:03d}",
+            "source_plan_rank": item.get("rank"),
+            "priority_score": item.get("priority_score"),
+            "dataset_id": dataset_id,
+            "field_id": field_id,
+            "field_type": field_type,
+            "strategy_id": strategy_id,
+            "strategy_name": variants.get("strategy_name"),
+            "variant_count": len(expressions),
+            "required_operators": variants.get("required_operators") or [],
+            "alpha_expressions": expressions,
+            "source_reasons": item.get("reasons") or [],
+        })
+
+    result = {
+        "success": True,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "plan_path": plan_path,
+        "output_path": output_path,
+        "markdown_path": markdown_path,
+        "requested_max_batches": max_batches,
+        "requested_max_variants": max_variants,
+        "batch_count": len(generated),
+        "expression_count": sum(len(item.get("alpha_expressions") or []) for item in generated),
+        "batches": generated,
+        "skipped": skipped,
+        "suggested_next_command": "python scripts/alpha_research_runner.py campaign --target-count 100 --min-sharpe 1.0 --max-new-batches 1",
+    }
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    if markdown_path:
+        markdown = Path(markdown_path)
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(_render_next_batches_markdown(result), encoding="utf-8")
+    return result
+
+
+def audit_alpha_next_batches(
+    batch_path: str = "alpha_research/next_batches.json",
+    output_path: str = "alpha_research/next_batches_audit.json",
+    markdown_path: str = "alpha_research/next_batches_audit.md",
+    operators_path: str = "alpha_research/operators.json",
+    expected_variants: int = 8,
+    require_operator_catalog: bool = False,
+) -> Dict[str, Any]:
+    """Audit generated next-batch expressions before live simulation."""
+    batch_file = Path(batch_path)
+    if not batch_file.exists():
+        return {
+            "success": False,
+            "passed": False,
+            "error": f"Batch file does not exist: {batch_path}",
+            "suggested_command": "python scripts/alpha_research_runner.py next-batches",
+        }
+    try:
+        payload = json.loads(batch_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {"success": False, "passed": False, "error": f"Invalid batch JSON: {exc}", "batch_path": batch_path}
+
+    operator_load = _load_operator_names(operators_path)
+    operator_names = set(operator_load.get("operator_names") or [])
+    operator_catalog_exists = bool(operator_load.get("exists"))
+    global_expression_owner: Dict[str, str] = {}
+    audits = []
+    issue_counts: Dict[str, int] = {}
+    total_expressions = 0
+
+    for batch in payload.get("batches") or []:
+        batch_id = str(batch.get("batch_id") or "").strip()
+        expressions = [str(item).strip() for item in (batch.get("alpha_expressions") or []) if str(item).strip()]
+        required_operators = [str(item).strip() for item in (batch.get("required_operators") or []) if str(item).strip()]
+        total_expressions += len(expressions)
+        issues = []
+        if not batch_id:
+            issues.append({"code": "missing_batch_id", "severity": "error"})
+        if not str(batch.get("dataset_id") or "").strip():
+            issues.append({"code": "missing_dataset_id", "severity": "error"})
+        if not str(batch.get("field_id") or "").strip():
+            issues.append({"code": "missing_field_id", "severity": "error"})
+        if not str(batch.get("strategy_id") or "").strip():
+            issues.append({"code": "missing_strategy_id", "severity": "error"})
+        if len(expressions) != expected_variants:
+            issues.append({
+                "code": "unexpected_variant_count",
+                "severity": "warning",
+                "expected": expected_variants,
+                "actual": len(expressions),
+            })
+        if not required_operators:
+            issues.append({"code": "missing_required_operators", "severity": "warning"})
+        if require_operator_catalog and not operator_catalog_exists:
+            issues.append({"code": "missing_operator_catalog", "severity": "error", "operators_path": operators_path})
+        if operator_names:
+            missing_operators = sorted([operator for operator in required_operators if operator not in operator_names])
+            if missing_operators:
+                issues.append({
+                    "code": "operator_not_in_catalog",
+                    "severity": "error",
+                    "operators": missing_operators,
+                })
+
+        local_hashes = set()
+        duplicate_indexes = []
+        global_duplicates = []
+        for index, expression in enumerate(expressions, start=1):
+            fingerprint = expression_fingerprint(expression)
+            if fingerprint in local_hashes:
+                duplicate_indexes.append(index)
+            local_hashes.add(fingerprint)
+            previous_owner = global_expression_owner.get(fingerprint)
+            if previous_owner:
+                global_duplicates.append({"expression_index": index, "previous_batch_id": previous_owner})
+            else:
+                global_expression_owner[fingerprint] = batch_id or f"batch_{len(audits) + 1}"
+        if duplicate_indexes:
+            issues.append({"code": "duplicate_expression_in_batch", "severity": "error", "expression_indexes": duplicate_indexes})
+        if global_duplicates:
+            issues.append({"code": "duplicate_expression_across_batches", "severity": "error", "duplicates": global_duplicates})
+
+        for issue in issues:
+            code = str(issue.get("code") or "unknown")
+            issue_counts[code] = issue_counts.get(code, 0) + 1
+        audits.append({
+            "batch_id": batch_id,
+            "dataset_id": batch.get("dataset_id"),
+            "field_id": batch.get("field_id"),
+            "strategy_id": batch.get("strategy_id"),
+            "variant_count": len(expressions),
+            "required_operators": required_operators,
+            "passed": not any(issue.get("severity") == "error" for issue in issues),
+            "issues": issues,
+        })
+
+    passed = bool(audits) and not any(not item.get("passed") for item in audits)
+    result = {
+        "success": True,
+        "passed": passed,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "batch_path": batch_path,
+        "output_path": output_path,
+        "markdown_path": markdown_path,
+        "operators_path": operators_path,
+        "operator_catalog_exists": operator_catalog_exists,
+        "operator_count": len(operator_names),
+        "expected_variants": expected_variants,
+        "batch_count": len(audits),
+        "passed_batch_count": sum(1 for item in audits if item.get("passed")),
+        "expression_count": total_expressions,
+        "issue_counts": dict(sorted(issue_counts.items())),
+        "batches": audits,
+        "next_actions": _next_batch_audit_actions(passed, operator_catalog_exists, require_operator_catalog, issue_counts),
+    }
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    if markdown_path:
+        markdown = Path(markdown_path)
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(_render_next_batches_audit_markdown(result), encoding="utf-8")
+    return result
+
+
+def _update_next_plan_stats(
+    stats: Dict[str, Dict[str, Any]],
+    key: str,
+    sharpe: Optional[float],
+    fitness: Optional[float],
+    turnover: Optional[float],
+    submission_passed: bool,
+    counted: bool,
+    failure_reasons: List[str],
+) -> None:
+    entry = stats.setdefault(key or "unknown", {
+        "attempts": 0,
+        "qualified_count": 0,
+        "submission_passed": 0,
+        "sum_sharpe": 0.0,
+        "count_sharpe": 0,
+        "sum_fitness": 0.0,
+        "count_fitness": 0,
+        "sum_turnover": 0.0,
+        "count_turnover": 0,
+        "best_sharpe": None,
+        "failure_reasons": {},
+    })
+    entry["attempts"] += 1
+    if counted:
+        entry["qualified_count"] += 1
+    if submission_passed:
+        entry["submission_passed"] += 1
+    if sharpe is not None:
+        entry["sum_sharpe"] += sharpe
+        entry["count_sharpe"] += 1
+        entry["best_sharpe"] = sharpe if entry["best_sharpe"] is None else max(entry["best_sharpe"], sharpe)
+    if fitness is not None:
+        entry["sum_fitness"] += fitness
+        entry["count_fitness"] += 1
+    if turnover is not None:
+        entry["sum_turnover"] += turnover
+        entry["count_turnover"] += 1
+    reason_counts = entry["failure_reasons"]
+    for reason in failure_reasons:
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+
+
+def _rank_next_plan_stats(stats: Dict[str, Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    ranked = []
+    for key, entry in stats.items():
+        attempts = max(int(entry.get("attempts") or 0), 1)
+        avg_sharpe = _safe_average(entry, "sum_sharpe", "count_sharpe")
+        avg_fitness = _safe_average(entry, "sum_fitness", "count_fitness")
+        avg_turnover = _safe_average(entry, "sum_turnover", "count_turnover")
+        best_sharpe = entry.get("best_sharpe")
+        qualified_count = int(entry.get("qualified_count") or 0)
+        submission_passed = int(entry.get("submission_passed") or 0)
+        score = qualified_count * 1000.0
+        score += submission_passed * 250.0
+        score += max(float(best_sharpe or 0.0), 0.0) * 100.0
+        score += max(float(avg_sharpe or 0.0), 0.0) * 50.0
+        score += max(float(avg_fitness or 0.0), 0.0) * 25.0
+        score += min(attempts, 20) * 2.0
+        if avg_turnover is not None and 0.01 < avg_turnover < 0.70:
+            score += 25.0
+        if avg_turnover is not None and avg_turnover >= 0.70:
+            score -= 100.0
+        failure_reasons = entry.get("failure_reasons") or {}
+        top_failures = [
+            {"reason": reason, "count": count}
+            for reason, count in sorted(failure_reasons.items(), key=lambda item: item[1], reverse=True)[:5]
+        ]
+        ranked.append({
+            "key": key,
+            "priority_score": round(score, 4),
+            "attempts": entry.get("attempts", 0),
+            "qualified_count": qualified_count,
+            "submission_passed": submission_passed,
+            "qualified_rate": qualified_count / attempts,
+            "submission_pass_rate": submission_passed / attempts,
+            "best_sharpe": best_sharpe,
+            "avg_sharpe": avg_sharpe,
+            "avg_fitness": avg_fitness,
+            "avg_turnover": avg_turnover,
+            "top_failure_reasons": top_failures,
+            "reason": _next_plan_reason(qualified_count, best_sharpe, avg_sharpe, avg_turnover),
+        })
+    return sorted(ranked, key=lambda item: item["priority_score"], reverse=True)[:limit]
+
+
+def _filter_template_rank_by_operator_support(
+    template_rank: List[Dict[str, Any]],
+    operator_names: set,
+    operator_catalog_exists: bool,
+    exclude_unsupported_operators: bool,
+) -> tuple:
+    filtered = []
+    kept = []
+    for item in template_rank:
+        template_id = str(item.get("key") or "")
+        support = _template_operator_support(template_id, operator_names, operator_catalog_exists)
+        item["operator_support"] = support
+        if exclude_unsupported_operators and support.get("known_unsupported"):
+            filtered.append({
+                "key": template_id,
+                "reason": "operator_not_in_catalog",
+                "operator_support": support,
+            })
+            continue
+        kept.append(item)
+    return kept, filtered
+
+
+def _template_operator_support(
+    template_id: str,
+    operator_names: set,
+    operator_catalog_exists: bool,
+) -> Dict[str, Any]:
+    template = next((item for item in STRATEGY_TEMPLATES if item.get("id") == template_id), None)
+    required = list(template.get("required_operators") or []) if template else []
+    if not operator_catalog_exists:
+        return {
+            "status": "unchecked",
+            "required_operators": required,
+            "missing_operators": [],
+            "known_unsupported": False,
+        }
+    if not required:
+        return {
+            "status": "unknown_template",
+            "required_operators": [],
+            "missing_operators": [],
+            "known_unsupported": False,
+        }
+    missing = sorted([operator for operator in required if operator not in operator_names])
+    return {
+        "status": "supported" if not missing else "unsupported",
+        "required_operators": required,
+        "missing_operators": missing,
+        "known_unsupported": bool(missing),
+    }
+
+
+def _next_plan_reason(
+    qualified_count: int,
+    best_sharpe: Optional[float],
+    avg_sharpe: Optional[float],
+    avg_turnover: Optional[float],
+) -> str:
+    if qualified_count > 0:
+        return "already_has_submission_passed_sharpe_hits"
+    if best_sharpe is not None and best_sharpe > 0.75:
+        return "near_target_best_sharpe"
+    if avg_sharpe is not None and avg_sharpe > 0.25:
+        return "positive_average_sharpe"
+    if avg_turnover is not None and avg_turnover >= 0.70:
+        return "high_turnover_penalty"
+    return "limited_or_mixed_history"
+
+
+def _record_field_id(record: Dict[str, Any]) -> str:
+    settings = record.get("settings") or {}
+    return _first_text(
+        record,
+        "field_id",
+        "fieldId",
+        "datafield_id",
+        "datafieldId",
+        "data_field_id",
+    ) or _first_text(
+        settings,
+        "field_id",
+        "fieldId",
+        "datafield_id",
+        "datafieldId",
+        "data_field_id",
+    )
+
+
+def _rank_catalog_fields(
+    field_records: List[Dict[str, Any]],
+    dataset_rank: List[Dict[str, Any]],
+    field_stats: Dict[str, Dict[str, Any]],
+    attempted_fields: set,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    dataset_scores = {item.get("key"): float(item.get("priority_score") or 0.0) for item in dataset_rank}
+    ranked_by_field: Dict[str, Dict[str, Any]] = {}
+    for record in field_records:
+        field_id = _catalog_text(record, "field_id", "fieldId", "datafield_id", "datafieldId", "id")
+        if not field_id:
+            continue
+        dataset_id = _catalog_text(record, "dataset_id", "datasetId", "dataSetId", "dataset")
+        field_type = _catalog_text(record, "field_type", "fieldType", "data_type", "dataType", "type")
+        score = dataset_scores.get(dataset_id, 0.0)
+        reasons = []
+        if dataset_id in dataset_scores:
+            reasons.append("high_priority_dataset")
+        if field_id not in attempted_fields:
+            score += 25.0
+            reasons.append("untried_field")
+        if str(field_type).upper() in {"MATRIX", "VECTOR"}:
+            score += 5.0
+            reasons.append("supported_data_type")
+        if field_id in field_stats:
+            field_rank = _rank_next_plan_stats({field_id: field_stats[field_id]}, 1)
+            if field_rank:
+                score += float(field_rank[0].get("priority_score") or 0.0)
+                reasons.append("field_has_history")
+        current = ranked_by_field.get(field_id)
+        item = {
+            "field_id": field_id,
+            "dataset_id": dataset_id,
+            "field_type": field_type or "MATRIX",
+            "priority_score": round(score, 4),
+            "reasons": reasons or ["catalog_fallback"],
+        }
+        if current is None or item["priority_score"] > current["priority_score"]:
+            ranked_by_field[field_id] = item
+
+    for field_id, entry in field_stats.items():
+        if field_id in ranked_by_field:
+            continue
+        field_rank = _rank_next_plan_stats({field_id: entry}, 1)
+        score = float(field_rank[0].get("priority_score") or 0.0) if field_rank else 0.0
+        ranked_by_field[field_id] = {
+            "field_id": field_id,
+            "dataset_id": "",
+            "field_type": "MATRIX",
+            "priority_score": round(score, 4),
+            "reasons": ["ledger_field_history"],
+        }
+
+    return sorted(ranked_by_field.values(), key=lambda item: item["priority_score"], reverse=True)[:limit]
+
+
+def _catalog_text(record: Dict[str, Any], *names: str) -> str:
+    containers = [record]
+    for nested_name in ("field", "datafield", "dataField", "dataset", "dataSet"):
+        nested = record.get(nested_name)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for container in containers:
+        value = _first_text(container, *names)
+        if value:
+            return value
+    return ""
+
+
+def _first_text(data: Dict[str, Any], *names: str) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for name in names:
+        value = data.get(name)
+        if isinstance(value, dict):
+            value = value.get("id") or value.get("name")
+        if isinstance(value, list):
+            value = value[0] if value else ""
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+
+def _build_next_batch_recommendations(
+    field_rank: List[Dict[str, Any]],
+    template_rank: List[Dict[str, Any]],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    template_ids = [item.get("key") for item in template_rank if item.get("key") and item.get("key") != "unknown"]
+    if not template_ids:
+        template_ids = [item["id"] for item in STRATEGY_TEMPLATES[:4]]
+    batches = []
+    for index, field in enumerate(field_rank[:limit]):
+        template_id = template_ids[index % len(template_ids)]
+        template_score = 0.0
+        for template in template_rank:
+            if template.get("key") == template_id:
+                template_score = float(template.get("priority_score") or 0.0)
+                break
+        batches.append({
+            "rank": index + 1,
+            "dataset_id": field.get("dataset_id") or "",
+            "field_id": field.get("field_id") or "",
+            "field_type": field.get("field_type") or "MATRIX",
+            "strategy_id": template_id,
+            "estimated_variants": 8,
+            "priority_score": round(float(field.get("priority_score") or 0.0) + template_score, 4),
+            "reasons": field.get("reasons") or [],
+        })
+    return sorted(batches, key=lambda item: item["priority_score"], reverse=True)
+
+
+def _next_plan_actions(
+    ledger_records: List[Dict[str, Any]],
+    field_records: List[Dict[str, Any]],
+    remaining: int,
+) -> List[Dict[str, str]]:
+    actions = []
+    if not field_records:
+        actions.append({
+            "action": "prime_field_catalog",
+            "command": "python scripts/alpha_research_runner.py prime",
+            "reason": "No local field catalog exists for dataset/field-aware prioritization.",
+        })
+    if not ledger_records:
+        actions.append({
+            "action": "start_campaign",
+            "command": "python scripts/alpha_research_runner.py campaign --target-count 100 --min-sharpe 1.0",
+            "reason": "No local alpha results exist yet.",
+        })
+    elif remaining > 0:
+        actions.append({
+            "action": "continue_campaign",
+            "command": "python scripts/alpha_research_runner.py campaign --target-count 100 --min-sharpe 1.0 --max-new-batches 1",
+            "reason": f"{remaining} more submission-passed Sharpe-qualified alphas are still needed.",
+        })
+    else:
+        actions.append({
+            "action": "finalize_evidence",
+            "command": "python scripts/alpha_research_runner.py finalize",
+            "reason": "Local ledger appears to have enough qualified records; produce the auditable package.",
+        })
+    return actions
+
+
+def _render_next_batch_plan_markdown(result: Dict[str, Any]) -> str:
+    lines = [
+        "# Alpha Next Batch Plan",
+        "",
+        f"- Generated at: {result.get('generated_at')}",
+        f"- Ledger records: {result.get('ledger_record_count')}",
+        f"- Field catalog records: {result.get('field_catalog_record_count')}",
+        f"- Operator catalog exists: {result.get('operator_catalog_exists')}",
+        f"- Operator-aware filtering: {result.get('exclude_unsupported_operators')}",
+        f"- Qualified submission-passed count: {result.get('qualified_submission_passed_count')}",
+        f"- Remaining count: {result.get('remaining_count')}",
+        "",
+        "## Recommended datasets",
+        "",
+        "| Rank | Dataset | Score | Attempts | Qualified | Best Sharpe | Reason |",
+        "|---:|---|---:|---:|---:|---:|---|",
+    ]
+    for index, item in enumerate(result.get("recommended_datasets") or [], start=1):
+        lines.append(
+            f"| {index} | {_md_cell(item.get('key'))} | {item.get('priority_score')} | "
+            f"{item.get('attempts')} | {item.get('qualified_count')} | {item.get('best_sharpe')} | "
+            f"{_md_cell(item.get('reason'))} |"
+        )
+
+    lines.extend([
+        "",
+        "## Recommended templates",
+        "",
+        "| Rank | Template | Score | Attempts | Qualified | Best Sharpe | Reason |",
+        "|---:|---|---:|---:|---:|---:|---|",
+    ])
+    for index, item in enumerate(result.get("recommended_templates") or [], start=1):
+        lines.append(
+            f"| {index} | {_md_cell(item.get('key'))} | {item.get('priority_score')} | "
+            f"{item.get('attempts')} | {item.get('qualified_count')} | {item.get('best_sharpe')} | "
+            f"{_md_cell(item.get('reason'))} |"
+        )
+
+    filtered_templates = result.get("filtered_templates") or []
+    if filtered_templates:
+        lines.extend([
+            "",
+            "## Filtered templates",
+            "",
+            "| Template | Reason | Missing operators |",
+            "|---|---|---|",
+        ])
+        for item in filtered_templates:
+            support = item.get("operator_support") or {}
+            lines.append(
+                f"| {_md_cell(item.get('key'))} | {_md_cell(item.get('reason'))} | "
+                f"{_md_cell(', '.join(support.get('missing_operators') or []))} |"
+            )
+
+    lines.extend([
+        "",
+        "## Next batches",
+        "",
+        "| Rank | Dataset | Field | Type | Strategy | Score |",
+        "|---:|---|---|---|---|---:|",
+    ])
+    for item in result.get("next_batches") or []:
+        lines.append(
+            f"| {item.get('rank')} | {_md_cell(item.get('dataset_id'))} | {_md_cell(item.get('field_id'))} | "
+            f"{_md_cell(item.get('field_type'))} | {_md_cell(item.get('strategy_id'))} | {item.get('priority_score')} |"
+        )
+
+    lines.extend(["", "## Next actions", ""])
+    for action in result.get("next_actions") or []:
+        lines.append(f"- `{action.get('action')}`: {action.get('reason')} Command: `{action.get('command')}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_next_batches_markdown(result: Dict[str, Any]) -> str:
+    lines = [
+        "# Alpha Next Batches",
+        "",
+        f"- Generated at: {result.get('generated_at')}",
+        f"- Source plan: `{result.get('plan_path')}`",
+        f"- Batch count: {result.get('batch_count')}",
+        f"- Expression count: {result.get('expression_count')}",
+        "",
+        "## Batch summary",
+        "",
+        "| Batch | Dataset | Field | Type | Strategy | Variants | Score |",
+        "|---|---|---|---|---|---:|---:|",
+    ]
+    for batch in result.get("batches") or []:
+        lines.append(
+            f"| {_md_cell(batch.get('batch_id'))} | {_md_cell(batch.get('dataset_id'))} | "
+            f"{_md_cell(batch.get('field_id'))} | {_md_cell(batch.get('field_type'))} | "
+            f"{_md_cell(batch.get('strategy_id'))} | {batch.get('variant_count')} | "
+            f"{batch.get('priority_score')} |"
+        )
+
+    lines.extend(["", "## Expressions", ""])
+    for batch in result.get("batches") or []:
+        lines.append(f"### {batch.get('batch_id')} - {batch.get('strategy_id')}")
+        lines.append("")
+        lines.append(f"- Dataset: `{batch.get('dataset_id')}`")
+        lines.append(f"- Field: `{batch.get('field_id')}`")
+        lines.append(f"- Required operators: `{', '.join(batch.get('required_operators') or [])}`")
+        lines.append("")
+        lines.append("```text")
+        for expression in batch.get("alpha_expressions") or []:
+            lines.append(expression)
+        lines.append("```")
+        lines.append("")
+
+    skipped = result.get("skipped") or []
+    if skipped:
+        lines.extend(["## Skipped plan items", ""])
+        for item in skipped:
+            lines.append(f"- `{item.get('reason')}`")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _load_operator_names(operators_path: str) -> Dict[str, Any]:
+    path = Path(operators_path)
+    if not path.exists():
+        return {"exists": False, "operator_names": [], "error": ""}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {"exists": True, "operator_names": [], "error": f"Invalid operator catalog JSON: {exc}"}
+    return {
+        "exists": True,
+        "operator_names": sorted(_extract_operator_names(payload)),
+        "error": "",
+    }
+
+
+def _extract_operator_names(value: Any) -> set:
+    names = set()
+    if isinstance(value, dict):
+        for key in ("name", "operator", "operatorName", "id"):
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip())
+        for key in ("operators", "results", "data", "items", "operator_names", "operatorNames"):
+            names.update(_extract_operator_names(value.get(key)))
+    elif isinstance(value, list):
+        for item in value:
+            names.update(_extract_operator_names(item))
+    elif isinstance(value, str) and value.strip():
+        names.add(value.strip())
+    return names
+
+
+def _next_batch_audit_actions(
+    passed: bool,
+    operator_catalog_exists: bool,
+    require_operator_catalog: bool,
+    issue_counts: Dict[str, int],
+) -> List[Dict[str, str]]:
+    actions = []
+    if not operator_catalog_exists:
+        actions.append({
+            "action": "refresh_operator_catalog",
+            "command": "python scripts/alpha_research_runner.py prime",
+            "reason": "No local operator catalog was found; operator support could not be fully checked.",
+        })
+    if issue_counts.get("operator_not_in_catalog"):
+        actions.append({
+            "action": "filter_unsupported_templates",
+            "command": "python scripts/alpha_research_runner.py next-plan && python scripts/alpha_research_runner.py next-batches",
+            "reason": "Some batches require operators missing from the local catalog.",
+        })
+    if issue_counts.get("duplicate_expression_in_batch") or issue_counts.get("duplicate_expression_across_batches"):
+        actions.append({
+            "action": "regenerate_batches",
+            "command": "python scripts/alpha_research_runner.py next-batches --max-batches 20",
+            "reason": "Duplicate expressions reduce simulation coverage.",
+        })
+    if require_operator_catalog and not operator_catalog_exists:
+        actions.append({
+            "action": "rerun_audit_after_prime",
+            "command": "python scripts/alpha_research_runner.py next-batches-audit --require-operator-catalog",
+            "reason": "The audit was configured to fail without an operator catalog.",
+        })
+    if passed:
+        actions.append({
+            "action": "run_live_campaign",
+            "command": "python scripts/alpha_research_runner.py campaign --target-count 100 --min-sharpe 1.0 --max-new-batches 1",
+            "reason": "Generated batches passed local structural checks.",
+        })
+    return actions
+
+
+def _render_next_batches_audit_markdown(result: Dict[str, Any]) -> str:
+    lines = [
+        "# Alpha Next Batches Audit",
+        "",
+        f"- Generated at: {result.get('generated_at')}",
+        f"- Passed: {result.get('passed')}",
+        f"- Batch count: {result.get('batch_count')}",
+        f"- Passed batch count: {result.get('passed_batch_count')}",
+        f"- Expression count: {result.get('expression_count')}",
+        f"- Operator catalog exists: {result.get('operator_catalog_exists')}",
+        f"- Operator count: {result.get('operator_count')}",
+        "",
+        "## Issue counts",
+        "",
+    ]
+    issue_counts = result.get("issue_counts") or {}
+    if issue_counts:
+        for code, count in issue_counts.items():
+            lines.append(f"- `{code}`: {count}")
+    else:
+        lines.append("- No issues found.")
+
+    lines.extend([
+        "",
+        "## Batch audit",
+        "",
+        "| Batch | Dataset | Field | Strategy | Variants | Passed | Issues |",
+        "|---|---|---|---|---:|---|---|",
+    ])
+    for batch in result.get("batches") or []:
+        issues = ", ".join(str(issue.get("code")) for issue in (batch.get("issues") or [])) or ""
+        lines.append(
+            f"| {_md_cell(batch.get('batch_id'))} | {_md_cell(batch.get('dataset_id'))} | "
+            f"{_md_cell(batch.get('field_id'))} | {_md_cell(batch.get('strategy_id'))} | "
+            f"{batch.get('variant_count')} | {batch.get('passed')} | {_md_cell(issues)} |"
+        )
+
+    lines.extend(["", "## Next actions", ""])
+    for action in result.get("next_actions") or []:
+        lines.append(f"- `{action.get('action')}`: {action.get('reason')} Command: `{action.get('command')}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _md_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("|", "\\|")
 
 
 def _resolve_ledger_path(ledger_path: Optional[str] = None) -> Path:

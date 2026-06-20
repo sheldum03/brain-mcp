@@ -27,8 +27,10 @@ from brain_mcp.research_runner import (
     export_alpha_research_progress_report,
     finalize_alpha_research_results,
     get_alpha_research_run_status,
+    import_alpha_next_batches_to_run_state,
     import_existing_multisimulations,
     import_existing_user_alphas,
+    prepare_alpha_seed_batches,
     prepare_qualified_alphas_from_ledger,
     prime_alpha_research_run,
     preview_alpha_research_batches,
@@ -50,6 +52,7 @@ from brain_mcp.research import (
     export_alpha_evidence_bundle,
     export_alpha_strategy_plan,
     export_alpha_research_report,
+    export_alpha_provenance_report,
     export_alpha_submission_queue,
     export_qualified_alpha_csv,
 )
@@ -91,6 +94,7 @@ def main() -> int:
     step.add_argument("--pending-timeout-minutes", type=float, default=45.0)
     step.add_argument("--min-priority-score", type=int)
     step.add_argument("--max-low-priority-skips", type=int, default=20)
+    step.add_argument("--require-seed-audit-pass", action="store_true")
     step.add_argument("--no-poll", action="store_true")
     step.add_argument("--state-path")
 
@@ -221,6 +225,18 @@ def main() -> int:
     dataset_lineage.add_argument("--min-sharpe", type=float, default=1.0)
     dataset_lineage.add_argument("--allow-unpassed-submission", action="store_true")
 
+    provenance_report = subparsers.add_parser("provenance-report", help="Export qualified-alpha provenance coverage report.")
+    provenance_report.add_argument("--output-path", default="alpha_research/alpha_provenance.json")
+    provenance_report.add_argument("--markdown-path", default="alpha_research/alpha_provenance.md")
+    provenance_report.add_argument("--ledger-path")
+    provenance_report.add_argument("--target-count", type=int, default=100)
+    provenance_report.add_argument("--min-sharpe", type=float, default=1.0)
+    provenance_report.add_argument("--allow-unpassed-submission", action="store_true")
+    provenance_report.add_argument("--allow-duplicate-expression", action="store_true")
+    provenance_report.add_argument("--require-field-id", action="store_true")
+    provenance_report.add_argument("--require-batch-id", action="store_true")
+    provenance_report.add_argument("--require-multisimulation-id", action="store_true")
+
     compact = subparsers.add_parser("compact", help="Write a de-duplicated ledger copy.")
     compact.add_argument("--ledger-path")
     compact.add_argument("--output-path", default="alpha_research/ledger.compacted.jsonl")
@@ -275,6 +291,8 @@ def main() -> int:
     finalize.add_argument("--queue-path", default="alpha_research/submission_queue.json")
     finalize.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
     finalize.add_argument("--dataset-lineage-markdown-path", default="alpha_research/dataset_lineage.md")
+    finalize.add_argument("--provenance-path", default="alpha_research/alpha_provenance.json")
+    finalize.add_argument("--provenance-markdown-path", default="alpha_research/alpha_provenance.md")
     finalize.add_argument("--submission-report-path", default="alpha_research/submission_report.json")
     finalize.add_argument("--submission-report-markdown-path", default="alpha_research/submission_report.md")
     finalize.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
@@ -292,12 +310,75 @@ def main() -> int:
     completion_status.add_argument("--manifest-path", default="alpha_research/completion_manifest.json")
     completion_status.add_argument("--queue-path", default="alpha_research/submission_queue.json")
     completion_status.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
+    completion_status.add_argument("--provenance-path", default="alpha_research/alpha_provenance.json")
     completion_status.add_argument("--submission-log-path", default="alpha_research/submission_log.jsonl")
     completion_status.add_argument("--require-submitted", action="store_true")
     completion_status.add_argument("--min-sharpe", type=float, default=1.0)
     completion_status.add_argument("--target-count", type=int, default=100)
     completion_status.add_argument("--allow-unpassed-submission", action="store_true")
     completion_status.add_argument("--allow-duplicate-expression", action="store_true")
+
+    next_plan = subparsers.add_parser("next-plan", help="Export an offline next-batch priority plan from ledger and field catalog evidence.")
+    next_plan.add_argument("--output-path", default="alpha_research/next_batch_plan.json")
+    next_plan.add_argument("--markdown-path", default="alpha_research/next_batch_plan.md")
+    next_plan.add_argument("--ledger-path", default=None)
+    next_plan.add_argument("--field-catalog-path", default="alpha_research/field_catalog.jsonl")
+    next_plan.add_argument("--operators-path", default="alpha_research/operators.json")
+    next_plan.add_argument("--exclude-unsupported-operators", action="store_true")
+    next_plan.add_argument("--target-count", type=int, default=100)
+    next_plan.add_argument("--min-sharpe", type=float, default=1.0)
+    next_plan.add_argument("--max-datasets", type=int, default=12)
+    next_plan.add_argument("--max-templates", type=int, default=8)
+    next_plan.add_argument("--max-fields", type=int, default=40)
+
+    next_batches = subparsers.add_parser("next-batches", help="Build concrete alpha-expression batches from next-plan output.")
+    next_batches.add_argument("--plan-path", default="alpha_research/next_batch_plan.json")
+    next_batches.add_argument("--output-path", default="alpha_research/next_batches.json")
+    next_batches.add_argument("--markdown-path", default="alpha_research/next_batches.md")
+    next_batches.add_argument("--max-batches", type=int, default=20)
+    next_batches.add_argument("--max-variants", type=int, default=8)
+
+    next_batches_audit = subparsers.add_parser("next-batches-audit", help="Audit generated next-batches before live simulation.")
+    next_batches_audit.add_argument("--batch-path", default="alpha_research/next_batches.json")
+    next_batches_audit.add_argument("--output-path", default="alpha_research/next_batches_audit.json")
+    next_batches_audit.add_argument("--markdown-path", default="alpha_research/next_batches_audit.md")
+    next_batches_audit.add_argument("--operators-path", default="alpha_research/operators.json")
+    next_batches_audit.add_argument("--expected-variants", type=int, default=8)
+    next_batches_audit.add_argument("--require-operator-catalog", action="store_true")
+
+    import_next_batches = subparsers.add_parser("import-next-batches", help="Import next-batches as priority seed batches for step/campaign.")
+    import_next_batches.add_argument("--batch-path", default="alpha_research/next_batches.json")
+    import_next_batches.add_argument("--audit-path", default="alpha_research/next_batches_audit.json")
+    import_next_batches.add_argument("--require-audit-pass", action="store_true")
+    import_next_batches.add_argument("--state-path")
+    import_next_batches.add_argument("--replace", action="store_true")
+    import_next_batches.add_argument("--keep-cursor", action="store_true")
+    import_next_batches.add_argument("--max-batches", type=int)
+
+    prepare_seed_batches = subparsers.add_parser("prepare-seed-batches", help="Build, audit, and import priority seed batches for live runner.")
+    prepare_seed_batches.add_argument("--state-path")
+    prepare_seed_batches.add_argument("--ledger-path")
+    prepare_seed_batches.add_argument("--field-catalog-path", default="alpha_research/field_catalog.jsonl")
+    prepare_seed_batches.add_argument("--operators-path", default="alpha_research/operators.json")
+    prepare_seed_batches.add_argument("--plan-path", default="alpha_research/next_batch_plan.json")
+    prepare_seed_batches.add_argument("--plan-markdown-path", default="alpha_research/next_batch_plan.md")
+    prepare_seed_batches.add_argument("--batch-path", default="alpha_research/next_batches.json")
+    prepare_seed_batches.add_argument("--batch-markdown-path", default="alpha_research/next_batches.md")
+    prepare_seed_batches.add_argument("--audit-path", default="alpha_research/next_batches_audit.json")
+    prepare_seed_batches.add_argument("--audit-markdown-path", default="alpha_research/next_batches_audit.md")
+    prepare_seed_batches.add_argument("--target-count", type=int, default=100)
+    prepare_seed_batches.add_argument("--min-sharpe", type=float, default=1.0)
+    prepare_seed_batches.add_argument("--max-datasets", type=int, default=12)
+    prepare_seed_batches.add_argument("--max-templates", type=int, default=8)
+    prepare_seed_batches.add_argument("--max-fields", type=int, default=40)
+    prepare_seed_batches.add_argument("--max-batches", type=int, default=20)
+    prepare_seed_batches.add_argument("--max-variants", type=int, default=8)
+    prepare_seed_batches.add_argument("--allow-unsupported-operators", action="store_true")
+    prepare_seed_batches.add_argument("--allow-missing-operator-catalog", action="store_true")
+    prepare_seed_batches.add_argument("--skip-import", action="store_true")
+    prepare_seed_batches.add_argument("--append", action="store_true")
+    prepare_seed_batches.add_argument("--keep-cursor", action="store_true")
+    prepare_seed_batches.add_argument("--allow-audit-fail-import", action="store_true")
 
     evidence_audit = subparsers.add_parser("evidence-audit", help="Audit final evidence package files and counts.")
     evidence_audit.add_argument("--final-ledger-path", default="alpha_research/ledger.final.jsonl")
@@ -308,6 +389,8 @@ def main() -> int:
     evidence_audit.add_argument("--queue-path", default="alpha_research/submission_queue.json")
     evidence_audit.add_argument("--dataset-lineage-path", default="alpha_research/dataset_lineage.json")
     evidence_audit.add_argument("--dataset-lineage-markdown-path", default="alpha_research/dataset_lineage.md")
+    evidence_audit.add_argument("--provenance-path", default="alpha_research/alpha_provenance.json")
+    evidence_audit.add_argument("--provenance-markdown-path", default="alpha_research/alpha_provenance.md")
     evidence_audit.add_argument("--submission-report-path", default="alpha_research/submission_report.json")
     evidence_audit.add_argument("--submission-report-markdown-path", default="alpha_research/submission_report.md")
     evidence_audit.add_argument("--target-count", type=int, default=100)
@@ -365,6 +448,7 @@ def main() -> int:
     campaign.add_argument("--pending-timeout-minutes", type=float, default=45.0)
     campaign.add_argument("--min-priority-score", type=int)
     campaign.add_argument("--max-low-priority-skips", type=int, default=20)
+    campaign.add_argument("--require-seed-audit-pass", action="store_true")
     campaign.add_argument("--adapt-every", type=int, default=5)
     campaign.add_argument("--sleep-seconds", type=float, default=30.0)
     campaign.add_argument("--import-existing-pages", type=int, default=5)
@@ -385,6 +469,7 @@ def main() -> int:
     autopilot.add_argument("--pending-timeout-minutes", type=float, default=45.0)
     autopilot.add_argument("--min-priority-score", type=int)
     autopilot.add_argument("--max-low-priority-skips", type=int, default=20)
+    autopilot.add_argument("--require-seed-audit-pass", action="store_true")
     autopilot.add_argument("--sleep-seconds", type=float, default=0.0)
     autopilot.add_argument("--adapt-every", type=int, default=5)
     autopilot.add_argument("--skip-import-existing", action="store_true")
@@ -430,6 +515,7 @@ def main() -> int:
             pending_timeout_minutes=args.pending_timeout_minutes,
             min_priority_score=args.min_priority_score,
             max_low_priority_skips=args.max_low_priority_skips,
+            require_seed_audit_pass=args.require_seed_audit_pass,
             state_path=args.state_path,
         )
     elif args.command == "status":
@@ -575,6 +661,19 @@ def main() -> int:
                 require_submission_pass=not args.allow_unpassed_submission,
                 target_count=args.target_count,
             )
+        elif args.command == "provenance-report":
+            result = export_alpha_provenance_report(
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                ledger_path=args.ledger_path,
+                target_count=args.target_count,
+                min_sharpe=args.min_sharpe,
+                require_submission_pass=not args.allow_unpassed_submission,
+                require_unique_expression=not args.allow_duplicate_expression,
+                require_field_id=args.require_field_id,
+                require_batch_id=args.require_batch_id,
+                require_multisimulation_id=args.require_multisimulation_id,
+            )
         elif args.command == "compact":
             result = compact_alpha_research_ledger(
                 ledger_path=args.ledger_path,
@@ -599,6 +698,7 @@ def main() -> int:
                 pending_timeout_minutes=args.pending_timeout_minutes,
                 min_priority_score=args.min_priority_score,
                 max_low_priority_skips=args.max_low_priority_skips,
+                require_seed_audit_pass=args.require_seed_audit_pass,
                 sleep_seconds=args.sleep_seconds,
                 adapt_every=args.adapt_every,
                 import_existing_first=not args.skip_import_existing,
@@ -631,6 +731,8 @@ def main() -> int:
                 queue_path=args.queue_path,
                 dataset_lineage_path=args.dataset_lineage_path,
                 dataset_lineage_markdown_path=args.dataset_lineage_markdown_path,
+                provenance_path=args.provenance_path,
+                provenance_markdown_path=args.provenance_markdown_path,
                 submission_report_path=args.submission_report_path,
                 submission_report_markdown_path=args.submission_report_markdown_path,
                 submission_log_path=args.submission_log_path,
@@ -649,12 +751,86 @@ def main() -> int:
                 manifest_path=args.manifest_path,
                 queue_path=args.queue_path,
                 dataset_lineage_path=args.dataset_lineage_path,
+                provenance_path=args.provenance_path,
                 submission_log_path=args.submission_log_path,
                 require_submitted=args.require_submitted,
                 min_sharpe=args.min_sharpe,
                 target_count=args.target_count,
                 require_submission_pass=not args.allow_unpassed_submission,
                 require_unique_expression=not args.allow_duplicate_expression,
+            )
+        elif args.command == "next-plan":
+            from brain_mcp.research import export_alpha_next_batch_plan
+
+            result = export_alpha_next_batch_plan(
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                ledger_path=args.ledger_path,
+                field_catalog_path=args.field_catalog_path,
+                operators_path=args.operators_path,
+                exclude_unsupported_operators=args.exclude_unsupported_operators,
+                target_count=args.target_count,
+                min_sharpe=args.min_sharpe,
+                max_datasets=args.max_datasets,
+                max_templates=args.max_templates,
+                max_fields=args.max_fields,
+            )
+        elif args.command == "next-batches":
+            from brain_mcp.research import export_alpha_next_batches
+
+            result = export_alpha_next_batches(
+                plan_path=args.plan_path,
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                max_batches=args.max_batches,
+                max_variants=args.max_variants,
+            )
+        elif args.command == "next-batches-audit":
+            from brain_mcp.research import audit_alpha_next_batches
+
+            result = audit_alpha_next_batches(
+                batch_path=args.batch_path,
+                output_path=args.output_path,
+                markdown_path=args.markdown_path,
+                operators_path=args.operators_path,
+                expected_variants=args.expected_variants,
+                require_operator_catalog=args.require_operator_catalog,
+            )
+        elif args.command == "import-next-batches":
+            result = import_alpha_next_batches_to_run_state(
+                batch_path=args.batch_path,
+                audit_path=args.audit_path,
+                require_audit_pass=args.require_audit_pass,
+                state_path=args.state_path,
+                append=not args.replace,
+                reset_cursor=not args.keep_cursor,
+                max_batches=args.max_batches,
+            )
+        elif args.command == "prepare-seed-batches":
+            result = prepare_alpha_seed_batches(
+                state_path=args.state_path,
+                ledger_path=args.ledger_path,
+                field_catalog_path=args.field_catalog_path,
+                operators_path=args.operators_path,
+                plan_output_path=args.plan_path,
+                plan_markdown_path=args.plan_markdown_path,
+                batch_output_path=args.batch_path,
+                batch_markdown_path=args.batch_markdown_path,
+                audit_output_path=args.audit_path,
+                audit_markdown_path=args.audit_markdown_path,
+                target_count=args.target_count,
+                min_sharpe=args.min_sharpe,
+                max_datasets=args.max_datasets,
+                max_templates=args.max_templates,
+                max_fields=args.max_fields,
+                max_batches=args.max_batches,
+                max_variants=args.max_variants,
+                exclude_unsupported_operators=not args.allow_unsupported_operators,
+                require_operator_catalog=not args.allow_missing_operator_catalog,
+                import_to_state=not args.skip_import,
+                replace_seed_queue=not args.append,
+                reset_cursor=not args.keep_cursor,
+                require_audit_pass=not args.allow_audit_fail_import,
             )
         elif args.command == "evidence-audit":
             result = audit_alpha_evidence_package(
@@ -666,6 +842,8 @@ def main() -> int:
                 queue_path=args.queue_path,
                 dataset_lineage_path=args.dataset_lineage_path,
                 dataset_lineage_markdown_path=args.dataset_lineage_markdown_path,
+                provenance_path=args.provenance_path,
+                provenance_markdown_path=args.provenance_markdown_path,
                 submission_report_path=args.submission_report_path,
                 submission_report_markdown_path=args.submission_report_markdown_path,
                 target_count=args.target_count,
@@ -691,6 +869,7 @@ def main() -> int:
                 pending_timeout_minutes=args.pending_timeout_minutes,
                 min_priority_score=args.min_priority_score,
                 max_low_priority_skips=args.max_low_priority_skips,
+                require_seed_audit_pass=args.require_seed_audit_pass,
                 adapt_every=args.adapt_every,
                 sleep_seconds=args.sleep_seconds,
                 import_existing_pages=args.import_existing_pages,
